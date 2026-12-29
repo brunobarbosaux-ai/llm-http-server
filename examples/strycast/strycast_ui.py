@@ -395,8 +395,21 @@ class LlamaSwapEngine(Engine):
             model_id = active_id
             model_name = active_id
             context = DEFAULT_CONTEXT
+        slot = self._active_slot()
+        if current is None and slot is not None:
+            # Production traffic bypassing this UI still shows up in Gufo's slots: publish it as the current
+            # request so /api/metrics live_throughput and the dashboard charts cover every client of the engine.
+            slot_id = slot.get("id", 0)
+            task_id = slot.get("id_task", slot.get("task_id"))
+            current = {
+                "id": f"gufo-slot{slot_id}-task{task_id}",
+                "model": slot.get("model") or model_id,
+                "tokens": 0,
+                "output_tokens": 0,
+                "phase": "reading",
+                "progress": None,
+            }
         if current:
-            slot = self._active_slot()
             if slot:
                 current = dict(current)
                 cache_tokens = slot.get("n_prompt_tokens_cache")

@@ -657,7 +657,8 @@
    * @llmdoc An engine with more than one slot always keeps the view with the dashed `Total` and one line per slot in its
    *         fixed color, even with 0 or 1 active request, so the chart does not change shape between turns. Without
    *         `state.slots`, that view needs more than one active request. `end` includes the most recent real tick, because
-   *         the snapshot is read slightly before the throughput. Without a live connection it returns null.
+   *         the snapshot is read slightly before the throughput. Without a live connection it returns null, and so does a
+   *         last finished request older than the window, so the idle chart never becomes a flat zero line.
    */
   function buildLive() {
     const v = panel.throughput;
@@ -671,6 +672,9 @@
     const mode = active.length ? 'live' : (finished.length ? 'last' : 'idle');
     const show = active.length ? active : (finished.length ? [finished[0]] : []);
     if (mode !== 'idle' && !show[0]) return null;
+    // A finished request older than the widest live window has no point left to draw: show the empty state
+    // instead of a flat zero line.
+    if (mode === 'last' && (show[0].end ?? 0) < panel.now - LIVE_WINDOW_MAX_S) return null;
     const multi = multipleBySlots || show.length > 1;
     const totalSlots = multipleBySlots ? engineSlots : show.length;
     const activeSlots = new Set(active.map((p) => p.slot).filter((idx) => Number.isInteger(idx)));

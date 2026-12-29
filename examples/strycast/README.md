@@ -20,7 +20,9 @@ unchanged from upstream `mavizao/llm-http-server` and remains Apache-2.0.
   - reports live state from llama-swap `/running` and `/v1/models`, selecting only
     chat/text models (sidecar TTS/ASR/image workers are ignored), and from Gufo
     `/slots` and `/metrics`: live prefill/decode telemetry, prefix-cache reuse and
-    the resident Gufo PID.
+    the resident Gufo PID. An active Gufo slot is published even when the request
+    came from another client (llama-swap `:8005` or Strycast `:11284`), so the
+    dashboard live charts cover production traffic that bypasses the UI.
 - `LlamaSwapSwitch` implements the model-switch controller:
   - exposes only chat/text models from llama-swap's `/v1/models` catalog (image,
     audio, video, embedding and reranker models are hidden);
