@@ -120,6 +120,54 @@ def test_first_change_without_reference_is_discarded(sampler) -> None:
     assert a.snapshot_view()["requests"][0]["series"] == [[2.0, None, 40.0]]
 
 
+def test_engine_measured_prefill_rate_fills_a_fast_prefill(sampler) -> None:
+    """A prefill that finished between two ticks gets the engine's measured rate on the first tick seen."""
+    a = sampler
+    state = one_slot_state("generating", 1188, 0, 8)
+    state["current_request"]["prefill_tok_s"] = 2958.0
+    a.register(state, 100.0, 100.0)
+    state = one_slot_state("generating", 1188, 0, 20)
+    state["current_request"]["prefill_tok_s"] = 2958.0
+    a.register(state, 101.0, 101.0)
+    prefill = [point for point in a.snapshot_view()["requests"][0]["series"] if point[1] is not None]
+    assert prefill == [[100.0, 2958.0, None]]
+
+
+def test_engine_rate_replaces_one_coarse_prefill_transition(sampler) -> None:
+    """A prefill seen reading once and then generating uses the engine rate instead of one long tick average."""
+    a = sampler
+    a.register(one_slot_state("reading", 0, 0), 100.0, 100.0)
+    state = one_slot_state("generating", 1188, 0, 8)
+    state["current_request"]["prefill_tok_s"] = 2958.0
+    a.register(state, 101.0, 101.0)
+    request = a.snapshot_view()["requests"][0]
+    assert [point for point in request["series"] if point[1] is not None] == [[101.0, 2958.0, None]]
+
+
+def test_engine_measured_rates_fill_a_request_seen_only_once(sampler) -> None:
+    """A short request whose whole active phase fits between ticks keeps both engine-measured rates."""
+    a = sampler
+    state = one_slot_state("generating", 1188, 0, 8)
+    state["current_request"]["prefill_tok_s"] = 2958.0
+    state["current_request"]["decode_tok_s"] = 90.0
+    a.register(state, 100.0, 100.0)
+    request = a.snapshot_view()["requests"][0]
+    assert request["series"] == [[100.0, 2958.0, 90.0]]
+    assert (request["prefill_tokens"], request["decode_tokens"]) == (1188, 8)
+
+
+def test_sampled_prefill_is_not_overwritten_by_engine_rate(sampler) -> None:
+    """A prefill sampled across ticks keeps its measured block rates."""
+    a = sampler
+    a.register(one_slot_state("reading", 0, 0), 100.0, 100.0)
+    a.register(one_slot_state("reading", 2048, 0), 101.0, 101.0)
+    state = one_slot_state("generating", 2048, 0, 8)
+    state["current_request"]["prefill_tok_s"] = 9999.0
+    a.register(state, 102.0, 102.0)
+    request = a.snapshot_view()["requests"][0]
+    assert request["series"] == [[101.0, 2048.0, None]]
+
+
 def test_missing_counters_give_no_point(sampler) -> None:
     """An engine that publishes no counter gets no point, and the counters stay None."""
     a = sampler

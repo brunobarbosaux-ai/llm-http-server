@@ -44,7 +44,8 @@ def extract_sequences(state: dict) -> list[dict]:
             without `output_tokens`).
     @llmdoc In a batch (`sequences`) the phase comes from the `state` of the sequence; with a single slot, from the
             global one (`reading` = prefill, `generating` = decode; `queued` is neither). A request that is still before the
-            decode and has no `output_tokens` counts 0 generated tokens.
+            decode and has no `output_tokens` counts 0 generated tokens. Optional `prefill_tok_s` and `decode_tok_s`
+            reported by the engine give measured phase rates when a phase finished between two sampler ticks.
     """
     output = []
     sequences = state.get("sequences")
@@ -57,7 +58,9 @@ def extract_sequences(state: dict) -> list[dict]:
             if decode is None and state_s in BATCH_PREFILL_PHASES:
                 decode = 0
             output.append({"key": "%s|%s" % (s.get("slot"), s.get("id")), "id": s.get("id"), "slot": s.get("slot"),
-                           "phase": phase, "prefill": _computed(s), "decode": decode})
+                           "phase": phase, "prefill": _computed(s), "decode": decode,
+                           "prefill_rate": _positive_rate(s.get("prefill_tok_s")),
+                           "decode_rate": _positive_rate(s.get("decode_tok_s"))})
         return output
     req = state.get("current_request")
     if not isinstance(req, dict) or req.get("id") is None:
@@ -70,7 +73,9 @@ def extract_sequences(state: dict) -> list[dict]:
         # zero is measured, and it gives the first second of the decode the right reference.
         decode = 0
     output.append({"key": "0|%s" % req["id"], "id": req["id"], "slot": 0, "phase": phase,
-                   "prefill": _computed(req), "decode": decode})
+                   "prefill": _computed(req), "decode": decode,
+                   "prefill_rate": _positive_rate(req.get("prefill_tok_s")),
+                   "decode_rate": _positive_rate(req.get("decode_tok_s"))})
     return output
 
 
@@ -200,10 +205,29 @@ class _Request:
         if self.first_tick is None:
             self.first_tick = tick
         self.phase = data["phase"]
+        had_prefill = any(point[0] is not None for point in self.points.values())
+        had_decode = any(point[1] is not None for point in self.points.values())
+        resolved_prefill: list[int] = []
+        resolved_decode: list[int] = []
         for index, counter, value, phase in ((0, self.prefill, data["prefill"], "prefill"),
                                              (1, self.decode, data["decode"], "decode")):
             for t, rate in counter.update(value, self.phase == phase, tick, monotonic):
                 self.points.setdefault(t, [None, None])[index] = rate
+                if index == 0:
+                    resolved_prefill.append(t)
+                else:
+                    resolved_decode.append(t)
+        measured = data.get("prefill_rate")
+        if measured is not None and not had_prefill:
+            # The prefill was not sampled across ticks: publish the engine's measured rate on the first tick
+            # seen (or replace a single coarse transition point with it). Longer sampled prefills stay sampled.
+            if not resolved_prefill:
+                self.points.setdefault(tick, [None, None])[0] = measured
+            elif len(resolved_prefill) == 1:
+                self.points[resolved_prefill[0]][0] = measured
+        measured_decode = data.get("decode_rate")
+        if measured_decode is not None and not had_decode and not resolved_decode:
+            self.points.setdefault(tick, [None, None])[1] = measured_decode
         for t in [t for t in self.points if t <= tick - point_limit]:
             del self.points[t]
 

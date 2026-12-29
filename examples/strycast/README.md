@@ -22,7 +22,9 @@ unchanged from upstream `mavizao/llm-http-server` and remains Apache-2.0.
     `/slots` and `/metrics`: live prefill/decode telemetry, prefix-cache reuse and
     the resident Gufo PID. An active Gufo slot is published even when the request
     came from another client (llama-swap `:8005` or Strycast `:11284`), so the
-    dashboard live charts cover production traffic that bypasses the UI.
+    dashboard live charts cover production traffic that bypasses the UI. Gufo's
+    `prompt_ms`/`predicted_ms` rates fill prefill and decode phases shorter than
+    the 1 s live-throughput sampling tick.
 - `LlamaSwapSwitch` implements the model-switch controller:
   - exposes only chat/text models from llama-swap's `/v1/models` catalog (image,
     audio, video, embedding and reranker models are hidden);

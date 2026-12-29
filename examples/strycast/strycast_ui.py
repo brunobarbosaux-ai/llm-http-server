@@ -182,6 +182,8 @@ class LlamaSwapEngine(Engine):
         self._last_error: str | None = None
         self._slots_ts = 0.0
         self._slots: list[dict[str, Any]] = []
+        self._last_slot: dict[str, Any] | None = None
+        self._last_slot_ts = 0.0
         self._cache_ts = 0.0
         self._cache_metrics: dict[str, float] = {}
         self._pid_ts = 0.0
@@ -296,7 +298,15 @@ class LlamaSwapEngine(Engine):
         for slot in self._slots_snapshot():
             if slot.get("is_processing") is True or (slot.get("id_task", -1) not in (-1, None)
                                                      and slot.get("state") not in (0, None)):
+                with self._lock:
+                    self._last_slot = dict(slot)
+                    self._last_slot_ts = time.monotonic()
                 return slot
+        # Gufo zeroes the slot as soon as the request ends. Keep the last active snapshot briefly so the 1 s
+        # throughput sampler can still read the final counters and measured rates of a short request.
+        with self._lock:
+            if self._last_slot is not None and time.monotonic() - self._last_slot_ts < 1.5:
+                return dict(self._last_slot)
         return None
 
     def _cache_snapshot(self, force: bool = False) -> dict[str, float] | None:
@@ -331,6 +341,8 @@ class LlamaSwapEngine(Engine):
             self._models_ts = 0.0
             self._running_ts = 0.0
             self._slots_ts = 0.0
+            self._last_slot = None
+            self._last_slot_ts = 0.0
             self._cache_ts = 0.0
             self._pid_ts = 0.0
             self._cache_reuses = 0
@@ -424,6 +436,12 @@ class LlamaSwapEngine(Engine):
                     processed = None
                 if isinstance(prompt_total, (int, float)) and not isinstance(prompt_total, bool) and prompt_total > 0:
                     current["tokens"] = int(prompt_total)
+                prompt_ms = slot.get("prompt_ms")
+                if (isinstance(processed, int) and processed > 0 and isinstance(prompt_ms, (int, float))
+                        and not isinstance(prompt_ms, bool) and prompt_ms > 0):
+                    # Gufo reports the prefill duration in ms once the prefill is done, so short prefills that
+                    # finish between two sampler ticks still get their measured rate.
+                    current["prefill_tok_s"] = processed / (float(prompt_ms) / 1000.0)
                 next_tokens = slot.get("next_token")
                 decoded = None
                 if isinstance(next_tokens, list) and next_tokens and isinstance(next_tokens[0], dict):
@@ -433,6 +451,10 @@ class LlamaSwapEngine(Engine):
                     if int(decoded) > 0:
                         current["phase"] = "generating"
                         current["progress"] = None
+                        predicted_ms = slot.get("predicted_ms")
+                        if (isinstance(predicted_ms, (int, float)) and not isinstance(predicted_ms, bool)
+                                and predicted_ms > 0):
+                            current["decode_tok_s"] = int(decoded) / (float(predicted_ms) / 1000.0)
                     else:
                         current["phase"] = "reading"
                         if processed is not None and isinstance(prompt_total, (int, float)) and prompt_total > 0:
@@ -743,6 +765,8 @@ class LlamaSwapEngine(Engine):
             with self._lock:
                 if self._current is not None and self._current.get("id") == req_id:
                     self._current = None
+                    self._last_slot = None
+                    self._last_slot_ts = 0.0
 
 
 class LlamaSwapSwitch:
