@@ -3,14 +3,15 @@
   Token page, served at `GET /login` when the server has a token.
 
   Responsibilities:
-  - Ask for the access token in a single field, with the error message next to it.
+  - Ask for the human password when one is set, or the access token otherwise, with the error message next to it.
   - Load the shared page context (brand and theme) and the script that opens the session.
 
   @package llm_http_server.ui.login
-  @llmdoc The server fills the `{{...}}` placeholders. The token never goes in the URL: the field has no `name`, so the form
-          alone sends nothing, and `login.js` puts it in the body of `POST /api/session`.
+  @llmdoc The server fills the `{{...}}` placeholders; `{{PASSWORD_SET}}` is read on every request, so the page follows a
+          password set at runtime. The credential never goes in the URL: the fields have no `name`, so the form alone sends
+          nothing, and `login.js` puts it in the body of `POST /api/session`.
 -->
-<html lang="en" data-theme="dark" data-brand="{{BRAND_NAME}}" data-brand-letter="{{BRAND_LETTER}}" data-storage-prefix="{{STORAGE_PREFIX}}" data-extension-key="{{EXTENSION_KEY}}" data-auth="{{AUTH_MODE}}">
+<html lang="en" data-theme="dark" data-brand="{{BRAND_NAME}}" data-brand-letter="{{BRAND_LETTER}}" data-storage-prefix="{{STORAGE_PREFIX}}" data-extension-key="{{EXTENSION_KEY}}" data-auth="{{AUTH_MODE}}" data-password-set="{{PASSWORD_SET}}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -29,12 +30,19 @@
   <main class="card">
     <div class="brand"><span class="brand-badge" aria-hidden="true" data-brand-text="letter">{{BRAND_LETTER}}</span><span data-brand-text="name">{{BRAND_NAME}}</span></div>
     <h1>Sign in</h1>
-    <p class="explanation">This server asks for an access token. Use the token it was started with.</p>
+    <p class="explanation" id="explanation">This server asks for an access token. Use the token it was started with.</p>
     <form id="form" method="post" novalidate>
-      <label for="token">Access token</label>
-      <input id="token" type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false" required autofocus aria-describedby="error">
+      <div id="password-group" hidden>
+        <label for="password">Password</label>
+        <input id="password" type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false" aria-describedby="error">
+      </div>
+      <div id="token-group" hidden>
+        <label for="token">Access token</label>
+        <input id="token" type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false" aria-describedby="error">
+      </div>
       <p id="error" class="error" role="alert"></p>
       <button id="signIn" type="submit">Sign in</button>
+      <button id="switchMode" type="button" class="link" hidden>Use access token instead</button>
     </form>
   </main>
 </body>

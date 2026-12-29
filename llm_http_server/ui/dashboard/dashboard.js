@@ -2272,6 +2272,127 @@
     }
   }
 
+  /* ---------- Account password ---------- */
+
+  let passwordSetState = false;
+
+  /**
+   * Show the password form of the banner, in setup or change mode.
+   * @param {boolean} changing True to ask for the current password too.
+   * @returns {void}
+   */
+  function showPasswordForm(changing) {
+    el('password-prompt-actions').hidden = true;
+    el('password-form').hidden = false;
+    el('password-current-row').hidden = !changing;
+    el('password-banner-title').textContent = changing ? 'Change your password' : 'Set a password for easier sign-in';
+    el('password-banner-note').textContent = changing
+      ? 'Enter the current password and the new one.'
+      : 'Right now the server only knows the access token. A password of at least 8 characters is easier to remember.';
+    el('password-current').value = '';
+    el('password-new').value = '';
+    el('password-confirm').value = '';
+    el('password-error').textContent = '';
+    (changing ? el('password-current') : el('password-new')).focus();
+  }
+
+  /**
+   * Close the password form, back to the setup prompt or to a hidden banner.
+   * @returns {void}
+   */
+  function hidePasswordForm() {
+    el('password-form').hidden = true;
+    el('password-current-row').hidden = true;
+    if (passwordSetState) {
+      el('password-banner').hidden = true;
+    } else {
+      el('password-prompt-actions').hidden = false;
+    }
+  }
+
+  /**
+   * Read whether a password is set and show the banner or the change button accordingly.
+   * @returns {Promise<void>}
+   * @llmdoc A failure keeps the banner hidden; the sample mode has no server to ask.
+   */
+  async function refreshPasswordStatus() {
+    if (window.EXAMPLE_APP) return; // the sample mode has no server to ask
+    let status;
+    try {
+      status = await fetchJSON('/api/password/status');
+    } catch (error) {
+      return;
+    }
+    passwordSetState = Boolean(status && status.set);
+    el('change-password').hidden = !passwordSetState;
+    el('password-banner').hidden = passwordSetState;
+    if (!passwordSetState) {
+      el('password-prompt-actions').hidden = false;
+      el('password-form').hidden = true;
+    }
+  }
+
+  /**
+   * Send the new password (and the current one when changing) to `POST /api/password`.
+   * @param {Event} event Submit of the form.
+   * @returns {Promise<void>}
+   * @llmdoc The `X-Local-Request: 1` header is required by the route; the browser check of the length only avoids a round
+   *         trip, the server validates again.
+   */
+  async function savePassword(event) {
+    event.preventDefault();
+    const changing = !el('password-current-row').hidden;
+    const password = el('password-new').value;
+    const confirm = el('password-confirm').value;
+    const error = el('password-error');
+    error.textContent = '';
+    if (password.length < 8) {
+      error.textContent = 'The password needs at least 8 characters.';
+      return;
+    }
+    if (password !== confirm) {
+      error.textContent = 'The two passwords do not match.';
+      return;
+    }
+    const save = el('password-save');
+    save.disabled = true;
+    try {
+      const body = { password, confirm };
+      if (changing) body.current_password = el('password-current').value;
+      const answer = await window.SessionApp.fetch('/api/password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Local-Request': '1' },
+        body: JSON.stringify(body),
+      });
+      if (answer.ok) {
+        passwordSetState = true;
+        el('change-password').hidden = false;
+        el('password-banner').hidden = true;
+        return;
+      }
+      const data = await answer.json().catch(() => null);
+      error.textContent = (data && data.error) || `Could not save the password (HTTP ${answer.status}).`;
+    } catch (failure) {
+      error.textContent = 'Could not reach the server.';
+    }
+    save.disabled = false;
+  }
+
+  /**
+   * Bind the password banner and read its state once.
+   * @returns {void}
+   */
+  function initPasswordBanner() {
+    el('password-open').addEventListener('click', () => showPasswordForm(false));
+    el('change-password').addEventListener('click', () => {
+      el('password-banner').hidden = false;
+      showPasswordForm(true);
+    });
+    el('password-cancel').addEventListener('click', hidePasswordForm);
+    el('password-form').addEventListener('submit', savePassword);
+    refreshPasswordStatus();
+  }
+
   /**
    * Bind the controls, build the blocks, open the event stream and schedule the periodic reads.
    * @returns {void}
@@ -2333,6 +2454,7 @@
     if (window.EXAMPLE_APP) el('source-footer').textContent = 'sample data (simulated in the browser)';
 
     applyMode(document.documentElement.dataset.mode === 'advanced' ? 'advanced' : 'basic');
+    initPasswordBanner();
     connect();
     setInterval(watch, 1000);
     loadHistory();

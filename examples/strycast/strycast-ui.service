@@ -12,6 +12,7 @@ ExecStart=/home/bruno/AI/services/strycast-ui/.venv/bin/python /home/bruno/AI/se
     --allow-external \
     --allowed-hosts 10.10.1.201,localhost,127.0.0.1 \
     --token-file /home/bruno/AI/services/strycast-ui/data/token.txt \
+    --password-file /home/bruno/AI/services/strycast-ui/data/password.json \
     --metrics-db /home/bruno/AI/services/strycast-ui/data/metrics.sqlite
 Restart=on-failure
 RestartSec=5

@@ -59,11 +59,27 @@ chmod 600 data/token.txt
   --allow-external \
   --allowed-hosts 10.10.1.201,localhost,127.0.0.1 \
   --token-file data/token.txt \
+  --password-file data/password.json \
   --metrics-db data/metrics.sqlite
 ```
 
-Open `http://<host>:11290/` for the dashboard or `/chat` for the chat. The login page
-asks for the token once and keeps a session cookie for 12 hours. `/health` is public.
+Open `http://<host>:11290/` for the dashboard or `/chat` for the chat. `/health` is public.
+
+## Sign in
+
+The server always keeps the access token (`data/token.txt`); it is the API key for scripts
+(`Authorization: Bearer …`) and the way to recover the account. On top of it you can set a
+human password:
+
+- On the first visit the login page asks for the token. After signing in, the dashboard shows a
+  banner offering to set a password (at least 8 characters, letters, digits and symbols such as
+  `. , / & ^ % $`). The banner stays until a password is set.
+- Once a password exists, the login page asks for it, with a *use access token instead* link for
+  recovery. The dashboard header has a *Change password* button.
+- The password is stored hashed (PBKDF2-HMAC-SHA256) in `data/password.json` (chmod 600); the file
+  is created when you first set it. Sign-in attempts are rate-limited per client address.
+- Sessions last 12 hours and are kept in `data/sessions.sqlite`, so a service restart does not sign
+  you out.
 
 Environment variables:
 

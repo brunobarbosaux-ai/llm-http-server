@@ -36,7 +36,8 @@ from ..metrics.live_throughput import ThroughputSampler
 from . import attachments
 from .queue import MultiplexedQueue
 from .routes import Routes
-from .security import MUTATING_METHODS, SESSION_END_ROUTE, SESSION_ROUTE, Policy, Sessions
+from .security import (MUTATING_METHODS, PASSWORD_ROUTE, PASSWORD_STATUS_ROUTE, SESSION_END_ROUTE, SESSION_ROUTE,
+                       LoginRateLimiter, PasswordStore, Policy, Sessions, validate_password)
 from .static import DEFAULT_UI_FOLDER, WebPages
 from .streams import FOLLOW_END_BLOCK, FollowStreams
 
@@ -426,7 +427,7 @@ class HTTPHandler(BaseHTTPRequestHandler):
             "engine": server.engine, "registry": server.registry, "switch": server.switch, "brand": server.brand,
             "throughput_sampler": server.throughput_sampler, "follow_streams": server.follow_streams,
             "origin_allowed": policy.origin_allowed, "authenticated": authenticated, "method": self.command,
-            "path": path, "still_authenticated": self._authenticated,
+            "path": path, "still_authenticated": self._authenticated, "client_address": self.client_address[0],
             "client_disconnected": self._client_disconnected,
         }
         with server.response_in_progress():
@@ -551,7 +552,8 @@ class InferenceServer(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
 
     def __init__(self, address: str, port: int, *, engine: MultiplexedQueue, registry, routes: Routes,
-                 switch: SwitchController, brand: Brand, policy: Policy, quiet: bool = False) -> None:
+                 switch: SwitchController, brand: Brand, policy: Policy, quiet: bool = False,
+                 sessions_database: str | None = None) -> None:
         """Open the socket and connect the shared objects.
 
         @param address Listen address, already accepted by the policy.
@@ -563,6 +565,7 @@ class InferenceServer(ThreadingHTTPServer):
         @param brand Brand.
         @param policy Exposure policy.
         @param quiet Turns the access log off.
+        @param sessions_database SQLite file that keeps the browser sessions across restarts, or None for memory only.
         @throws OSError The port is in use.
         """
         if ":" in address:
@@ -581,7 +584,7 @@ class InferenceServer(ThreadingHTTPServer):
         self._responses = 0
         self._response_ended = threading.Condition()
         super().__init__((address, port), HTTPHandler)
-        self.sessions = Sessions(brand.storage_prefix, self.server_address[1])
+        self.sessions = Sessions(brand.storage_prefix, self.server_address[1], sessions_database)
         engine.set_context_hint(switch.context_hint)
         engine.set_on_finish(self.throughput_sampler.record_finish)
         switch.bind(self)
@@ -875,25 +878,42 @@ class APIRoutes:
             routes.register(method, path, function)
 
 
-def register_session_routes(routes: Routes, policy: Policy, sessions: Callable[[], Sessions]) -> None:
-    """Register the browser session routes.
+def register_session_routes(routes: Routes, policy: Policy, sessions: Callable[[], Sessions],
+                            password_store: PasswordStore | None = None,
+                            rate_limiter: LoginRateLimiter | None = None) -> None:
+    """Register the browser session and password routes.
 
     @param routes Route table.
     @param policy Exposure policy, which has the token.
     @param sessions Function that returns the sessions of the server.
+    @param password_store Optional store of the human password, which also opens a session.
+    @param rate_limiter Optional limiter of the sign-in attempts per client address.
     """
 
     def open(context: dict[str, Any]) -> dict[str, Any]:
-        """`POST /api/session`: exchange the token for a session cookie."""
+        """`POST /api/session`: exchange the password or the token for a session cookie."""
         if context["headers"].get("content-type", "").split(";")[0].strip().lower() != "application/json":
             return _json(415, {"error": "Content-Type must be application/json"})
-        if not policy.token:
-            return _json(404, {"error": "this server has no token configured"})
-        body = context["body"]
-        token = body.get("token") if isinstance(body, dict) else None
-        if not isinstance(token, str) or not policy.token_matches(token.strip()):
+        password_available = password_store is not None and password_store.is_set()
+        if not password_available and not policy.token:
+            return _json(404, {"error": "this server has no token or password configured"})
+        address = context.get("client_address")
+        if rate_limiter is not None and rate_limiter.blocked(address):
+            return _json(429, {"error": "too many failed attempts; wait a minute and try again"})
+        body = context["body"] if isinstance(context["body"], dict) else {}
+        password, token = body.get("password"), body.get("token")
+        accepted = False
+        if isinstance(password, str) and password_available and password_store.verify(password):
+            accepted = True
+        elif isinstance(token, str) and policy.token and policy.token_matches(token.strip()):
+            accepted = True
+        if not accepted:
+            if rate_limiter is not None:
+                rate_limiter.record_failure(address)
             time.sleep(WRONG_TOKEN_DELAY_S)
-            return _json(401, {"error": "invalid token"})
+            return _json(401, {"error": "invalid password or token"})
+        if rate_limiter is not None:
+            rate_limiter.reset(address)
         return {"status": 204, "headers": {"Set-Cookie": sessions().open(), "Cache-Control": "no-store"},
                 "bytes": b""}
 
@@ -902,13 +922,45 @@ def register_session_routes(routes: Routes, policy: Policy, sessions: Callable[[
         cookie = sessions().close(context["headers"].get("cookie"))
         return {"status": 204, "headers": {"Set-Cookie": cookie, "Cache-Control": "no-store"}, "bytes": b""}
 
+    def password_status(context: dict[str, Any]) -> dict[str, Any]:
+        """`GET /api/password/status`: say whether a human password is set."""
+        return _json(200, {"set": bool(password_store is not None and password_store.is_set())})
+
+    def set_password(context: dict[str, Any]) -> dict[str, Any]:
+        """`POST /api/password`: set the first password, or change it when one already exists."""
+        refusal = local_request_refusal(context, "change the password")
+        if refusal is not None:
+            return refusal
+        if password_store is None:
+            return _json(503, {"error": "this server has no password file configured"})
+        body = context["body"]
+        if not isinstance(body, dict):
+            return _json(400, {"error": "the JSON body must be an object"})
+        password, confirm, current = body.get("password"), body.get("confirm"), body.get("current_password")
+        if not isinstance(password, str) or password != confirm:
+            return _json(400, {"error": "the password and its confirmation must match"})
+        reason = validate_password(password)
+        if reason is not None:
+            return _json(400, {"error": reason})
+        if password_store.is_set():
+            if not isinstance(current, str) or not password_store.verify(current):
+                return _json(403, {"error": "the current password is wrong"})
+        try:
+            password_store.set(password)
+        except (ValueError, OSError) as error:
+            return _json(500, {"error": f"cannot save the password: {error}"})
+        return {"status": 204, "headers": {"Cache-Control": "no-store"}, "bytes": b""}
+
     routes.register("POST", SESSION_ROUTE, open)
     routes.register("POST", SESSION_END_ROUTE, close)
+    routes.register("GET", PASSWORD_STATUS_ROUTE, password_status)
+    routes.register("POST", PASSWORD_ROUTE, set_password)
 
 
 def create_server(address: str, port: int, *, engine, registry, switch: SwitchController, brand: Brand,
                   policy: Policy, quiet: bool = False, system_sources: Callable[[], dict] | None = None,
-                  metrics_interval_s: float = 1.0, ui_folder: str = DEFAULT_UI_FOLDER) -> InferenceServer:
+                  metrics_interval_s: float = 1.0, ui_folder: str = DEFAULT_UI_FOLDER,
+                  password_file: str | None = None, sessions_database: str | None = None) -> InferenceServer:
     """Assemble a server ready for `serve_forever`.
 
     @param address Listen address.
@@ -922,19 +974,24 @@ def create_server(address: str, port: int, *, engine, registry, switch: SwitchCo
     @param system_sources Function that describes the metric sources, or None.
     @param metrics_interval_s Interval between events of `/api/metrics`.
     @param ui_folder Folder of the web pages.
+    @param password_file JSON file of the human password, or None to disable it.
+    @param sessions_database SQLite file that keeps the browser sessions across restarts, or None for memory only.
     @return Server with every route registered.
     """
     from ..translators import anthropic, openai, responses
 
+    password_store = PasswordStore(password_file)
+    rate_limiter = LoginRateLimiter()
     queue = MultiplexedQueue(engine, registry)
     routes = Routes()
     openai.register_routes(routes)
     responses.register_routes(routes)
     anthropic.register_routes(routes)
     APIRoutes(queue, system_sources, metrics_interval_s).register_routes(routes)
-    WebPages(brand, bool(policy.token), ui_folder).register_routes(routes)
+    WebPages(brand, bool(policy.token), ui_folder,
+             password_set=(password_store.is_set if password_file else None)).register_routes(routes)
     server: InferenceServer
-    register_session_routes(routes, policy, lambda: server.sessions)
+    register_session_routes(routes, policy, lambda: server.sessions, password_store, rate_limiter)
     server = InferenceServer(address, port, engine=queue, registry=registry, routes=routes, switch=switch, brand=brand,
-                             policy=policy, quiet=quiet)
+                             policy=policy, quiet=quiet, sessions_database=sessions_database)
     return server

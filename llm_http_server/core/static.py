@@ -16,6 +16,7 @@ import hashlib
 import html
 import mimetypes
 import os
+from typing import Callable
 from urllib.parse import unquote
 
 from ..contract import Brand
@@ -88,15 +89,18 @@ def files_version(folder: str) -> str:
 class WebPages:
     """Pages and static files of one server, with its brand."""
 
-    def __init__(self, brand: Brand, with_token: bool, folder: str = DEFAULT_UI_FOLDER) -> None:
+    def __init__(self, brand: Brand, with_token: bool, folder: str = DEFAULT_UI_FOLDER,
+                 password_set: Callable[[], bool] | None = None) -> None:
         """Prepare the placeholder values.
 
         @param brand Brand of the server.
         @param with_token True when the server has a token, which turns the token page on.
         @param folder Folder of the pages.
+        @param password_set Function that says whether a human password exists, read on every page request.
         """
         self._folder = folder
         self._with_token = with_token
+        self._password_set = password_set
         values = {"BRAND_NAME": brand.name, "BRAND_LETTER": brand.letter,
                   "STORAGE_PREFIX": brand.storage_prefix, "EXTENSION_KEY": brand.extension_key,
                   "AUTH_MODE": "token" if with_token else "none", "ASSET_VERSION": files_version(folder)}
@@ -108,7 +112,8 @@ class WebPages:
 
         @param relative Path relative to the folder, as it came in the URL.
         @return 200 with the content, or 404.
-        @llmdoc `no-cache` makes the browser revalidate after an update. Pages may not be framed by another site.
+        @llmdoc `no-cache` makes the browser revalidate after an update. Pages may not be framed by another site. The
+                `{{PASSWORD_SET}}` marker is read on every request, so the login page follows a password set at runtime.
         """
         target = safe_resolve(self._folder, relative)
         if target is None:
@@ -120,6 +125,8 @@ class WebPages:
         if target.endswith(".html"):
             for marker, value in self._values.items():
                 content = content.replace(marker, value)
+            password_set = "true" if (self._password_set is not None and self._password_set()) else "false"
+            content = content.replace(b"{{PASSWORD_SET}}", password_set.encode("utf-8"))
             headers["X-Frame-Options"] = "SAMEORIGIN"
         return {"status": 200, "headers": headers, "bytes": content}
 

@@ -73,3 +73,8 @@ button {
 button:hover:not(:disabled) { background: var(--highlight-strong); }
 button:disabled { opacity: .6; cursor: wait; }
 @media (prefers-reduced-motion: reduce) { button { transition: none; } }
+button.link {
+  width: auto; min-height: 0; margin: 12px auto 0; padding: 2px 4px; display: block; border: 0; background: none;
+  color: var(--text-soft); font-weight: 500; font-size: .8125rem; text-decoration: underline; cursor: pointer;
+}
+button.link:hover:not(:disabled) { background: none; color: var(--highlight); }

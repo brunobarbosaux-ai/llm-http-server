@@ -43,6 +43,7 @@ class ServerOptions:
     origins: str | None = None
     token_file: str | None = None
     allow_no_token: bool = False
+    password_file: str | None = None
     database: str = DEFAULT_DATABASE
     quiet: bool = False
 
@@ -65,6 +66,8 @@ def add_options(parser: argparse.ArgumentParser, default_database: str = DEFAULT
     group.add_argument("--token-file", metavar="FILE", help="file with the API token")
     group.add_argument("--allow-no-token", action="store_true",
                        help="allow external access without a token, on a host isolated by a firewall")
+    group.add_argument("--password-file", metavar="FILE",
+                       help="JSON file that keeps the hashed human password; the dashboard offers to set it")
     group.add_argument("--metrics-db", default=default_database, metavar="FILE",
                        help=f"SQLite file for the metrics (default: {default_database})")
     group.add_argument("--quiet", action="store_true", help="turn the access log off")
@@ -79,7 +82,7 @@ def options_from(arguments: argparse.Namespace) -> ServerOptions:
     return ServerOptions(port=arguments.port, address=arguments.host, allow_external=arguments.allow_external,
                          hosts=arguments.allowed_hosts, origins=arguments.allowed_origins,
                          token_file=arguments.token_file, allow_no_token=arguments.allow_no_token,
-                         database=arguments.metrics_db, quiet=arguments.quiet)
+                         password_file=arguments.password_file, database=arguments.metrics_db, quiet=arguments.quiet)
 
 
 class _Signals:
@@ -172,10 +175,12 @@ def run(composition: Composition, options: ServerOptions) -> int:
     try:
         registry = Registry(options.database)
         collector = SystemCollector(registry, composition.readers)
+        sessions_database = os.path.join(os.path.dirname(os.path.abspath(options.database)), "sessions.sqlite")
         try:
             server = create_server(options.address, options.port, engine=engine, registry=registry,
                                    switch=composition.switch, brand=brand, policy=policy,
-                                   quiet=options.quiet, system_sources=collector.sources)
+                                   quiet=options.quiet, system_sources=collector.sources,
+                                   password_file=options.password_file, sessions_database=sessions_database)
         except OSError as error:
             print(f"{brand.name}: cannot listen on {options.address}:{options.port}: {error}", file=sys.stderr,
                   flush=True)

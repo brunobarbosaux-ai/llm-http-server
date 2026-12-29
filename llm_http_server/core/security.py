@@ -5,6 +5,7 @@ Responsibilities:
 - Check the `Host` header (DNS rebinding) and the `Origin` header (cross-site requests) of every request.
 - Authenticate `/v1/*` and `/api/*` by `Authorization: Bearer`, `X-API-Key` or a browser session cookie.
 - Keep the browser sessions opened with the token.
+- Keep an optional human password (PBKDF2) that opens the same browser sessions, and rate-limit the sign-in route.
 
 @package llm_http_server.core.security
 @llmdoc Fail-closed: the policy is validated before the socket is opened, so a refused configuration never listens.
@@ -13,11 +14,14 @@ Responsibilities:
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import ipaddress
+import json
 import os
 import secrets
 import socket
+import sqlite3
 import threading
 import time
 from dataclasses import dataclass
@@ -33,6 +37,13 @@ SESSION_ROUTE = "/api/session"
 SESSION_END_ROUTE = "/api/session/logout"
 SESSION_LIFETIME_S = 12 * 3600.0
 MAX_SESSIONS = 1000
+PASSWORD_ROUTE = "/api/password"
+PASSWORD_STATUS_ROUTE = "/api/password/status"
+PASSWORD_MIN_LENGTH = 8
+PASSWORD_ITERATIONS = 600_000
+PASSWORD_SALT_BYTES = 16
+LOGIN_MAX_FAILURES = 10
+LOGIN_LOCKOUT_S = 60.0
 
 
 class PolicyError(ValueError):
@@ -257,21 +268,37 @@ class Policy:
 
 
 class Sessions:
-    """Browser sessions opened with the token.
+    """Browser sessions opened with the token or the password.
 
-    @llmdoc The cookie carries a random identifier, never the token. Sessions live in memory: a restart asks for the
-            token again. The cookie name has the port because browsers share cookies between ports of the same host.
+    @llmdoc The cookie carries a random identifier, never the credential. When a database path is given the sessions are
+            kept in SQLite and survive a restart; otherwise they live in memory only and a restart asks to sign in again.
+            The cookie name has the port because browsers share cookies between ports of the same host.
     """
 
-    def __init__(self, prefix: str, port: int) -> None:
-        """Create an empty register.
+    def __init__(self, prefix: str, port: int, database: str | None = None) -> None:
+        """Create the register, loading the sessions the database still holds.
 
         @param prefix Brand prefix of the cookie name.
         @param port Port of the server.
+        @param database SQLite file that keeps the sessions across restarts, or None for memory only.
         """
         self.cookie_name = f"{prefix}_session_{port}"
         self._lock = threading.Lock()
         self._valid: dict[str, float] = {}
+        self._connection: sqlite3.Connection | None = None
+        if database:
+            try:
+                self._connection = sqlite3.connect(database, check_same_thread=False, isolation_level=None)
+                self._connection.execute("PRAGMA journal_mode=WAL")
+                self._connection.execute(
+                    "CREATE TABLE IF NOT EXISTS browser_sessions (id TEXT PRIMARY KEY, expires_at REAL NOT NULL)")
+                now = time.time()
+                for identifier, expires_at in self._connection.execute(
+                        "SELECT id, expires_at FROM browser_sessions WHERE expires_at > ?", (now,)):
+                    self._valid[identifier] = expires_at
+                self._connection.execute("DELETE FROM browser_sessions WHERE expires_at <= ?", (now,))
+            except sqlite3.Error:
+                self._connection = None  # a broken sessions file must not stop the server: fall back to memory
 
     def open(self) -> str:
         """Open a session.
@@ -279,14 +306,31 @@ class Sessions:
         @return Value of the `Set-Cookie` header.
         """
         identifier = secrets.token_urlsafe(32)
-        now = time.monotonic()
+        expires_at = time.time() + SESSION_LIFETIME_S
         with self._lock:
-            self._valid = {i: end for i, end in self._valid.items() if end > now}
+            self._sweep()
             while len(self._valid) >= MAX_SESSIONS:
                 del self._valid[next(iter(self._valid))]
-            self._valid[identifier] = now + SESSION_LIFETIME_S
+            self._valid[identifier] = expires_at
+            self._write("INSERT OR REPLACE INTO browser_sessions (id, expires_at) VALUES (?, ?)",
+                        (identifier, expires_at))
         return (f"{self.cookie_name}={identifier}; Path=/; Max-Age={int(SESSION_LIFETIME_S)}; HttpOnly; "
                 "SameSite=Strict")
+
+    def _sweep(self) -> None:
+        """Drop the expired sessions of memory and of the database. The caller holds the lock."""
+        now = time.time()
+        self._valid = {i: end for i, end in self._valid.items() if end > now}
+        self._write("DELETE FROM browser_sessions WHERE expires_at <= ?", (now,))
+
+    def _write(self, sql: str, parameters: tuple) -> None:
+        """Run a statement against the sessions database, if there is one. The caller holds the lock."""
+        if self._connection is None:
+            return
+        try:
+            self._connection.execute(sql, parameters)
+        except sqlite3.Error:
+            pass
 
     def _new_id(self, header: str | None) -> str | None:
         """Read the session identifier from a `Cookie` header.
@@ -312,7 +356,7 @@ class Sessions:
         if identifier is None:
             return False
         with self._lock:
-            return self._valid.get(identifier, 0.0) > time.monotonic()
+            return self._valid.get(identifier, 0.0) > time.time()
 
     def close(self, header: str | None) -> str:
         """Close the session of a request.
@@ -323,4 +367,158 @@ class Sessions:
         identifier = self._new_id(header)
         with self._lock:
             self._valid.pop(identifier or "", None)
+            if identifier:
+                self._write("DELETE FROM browser_sessions WHERE id = ?", (identifier,))
         return f"{self.cookie_name}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
+
+
+def validate_password(password: str) -> str | None:
+    """Check a password and return the reason it is refused, or None when it is accepted.
+
+    @param password Candidate password.
+    @return English reason, or None.
+    @llmdoc At least `PASSWORD_MIN_LENGTH` characters of printable ASCII (letters, digits and symbols such as
+            `. , / & ^ % $`). Leading and trailing whitespace is not part of the password.
+    """
+    value = password.strip()
+    if len(value) < PASSWORD_MIN_LENGTH:
+        return f"the password needs at least {PASSWORD_MIN_LENGTH} characters"
+    if any(not (32 <= ord(character) <= 126) for character in value):
+        return "the password can only use printable characters (letters, digits and symbols)"
+    return None
+
+
+class PasswordStore:
+    """The single human password, kept hashed in a JSON file.
+
+    @llmdoc PBKDF2-HMAC-SHA256 with a random salt; the file never holds the password. Thread-safe: the sign-in route and
+            the dashboard can read and change it from different threads.
+    """
+
+    def __init__(self, path: str | None) -> None:
+        """Prepare the store.
+
+        @param path JSON file that holds the hashed password, or None to disable the password.
+        """
+        self._path = path
+        self._lock = threading.Lock()
+
+    def is_set(self) -> bool:
+        """Say whether a password exists.
+
+        @return True when the file holds a usable hash.
+        """
+        return self._read() is not None
+
+    def _read(self) -> dict | None:
+        """Read the stored record, or None when there is no usable one. The caller holds the lock."""
+        if not self._path:
+            return None
+        try:
+            with open(self._path, encoding="utf-8") as file:
+                record = json.load(file)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(record, dict):
+            return None
+        if not all(isinstance(record.get(key), str) for key in ("salt", "hash")):
+            return None
+        iterations = record.get("iterations")
+        if not isinstance(iterations, int) or iterations <= 0:
+            return None
+        return record
+
+    def verify(self, password: str) -> bool:
+        """Check a password against the stored hash.
+
+        @param password Candidate password.
+        @return True when it matches.
+        """
+        with self._lock:
+            record = self._read()
+        if record is None:
+            return False
+        candidate = self._hash(password, bytes.fromhex(record["salt"]), int(record["iterations"]))
+        return hmac.compare_digest(candidate, bytes.fromhex(record["hash"]))
+
+    def set(self, password: str) -> None:
+        """Hash a password and write it to the file.
+
+        @param password New password.
+        @throws ValueError The path is missing or the file cannot be written.
+        """
+        if not self._path:
+            raise ValueError("no password file configured")
+        salt = secrets.token_bytes(PASSWORD_SALT_BYTES)
+        digest = self._hash(password, salt, PASSWORD_ITERATIONS)
+        record = {"salt": salt.hex(), "hash": digest.hex(), "iterations": PASSWORD_ITERATIONS,
+                  "updated": time.time()}
+        directory = os.path.dirname(os.path.abspath(self._path))
+        os.makedirs(directory, exist_ok=True)
+        temporary = f"{self._path}.tmp"
+        with open(temporary, "w", encoding="utf-8") as file:
+            json.dump(record, file)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, self._path)
+        try:
+            os.chmod(self._path, 0o600)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _hash(password: str, salt: bytes, iterations: int) -> bytes:
+        """Derive the key of a password.
+
+        @param password Password, stripped of surrounding whitespace.
+        @param salt Random salt.
+        @param iterations PBKDF2 rounds.
+        @return Raw key.
+        """
+        return hashlib.pbkdf2_hmac("sha256", password.strip().encode("utf-8"), salt, iterations)
+
+
+class LoginRateLimiter:
+    """Limits the sign-in attempts per client address.
+
+    @llmdoc In memory: after `LOGIN_MAX_FAILURES` wrong answers the address waits `LOGIN_LOCKOUT_S` seconds. A success
+            clears the counter. It slows a guesser down; the PBKDF2 cost is what really protects the password.
+    """
+
+    def __init__(self) -> None:
+        """Create an empty limiter."""
+        self._lock = threading.Lock()
+        self._failures: dict[str, tuple[int, float]] = {}
+
+    def blocked(self, address: str | None) -> bool:
+        """Say whether the address must wait before trying again.
+
+        @param address Client address, or None.
+        @return True while the address is locked out.
+        """
+        if not address:
+            return False
+        with self._lock:
+            failures, until = self._failures.get(address, (0, 0.0))
+            return failures >= LOGIN_MAX_FAILURES and time.monotonic() < until
+
+    def record_failure(self, address: str | None) -> None:
+        """Count a wrong answer.
+
+        @param address Client address, or None.
+        """
+        if not address:
+            return
+        with self._lock:
+            failures, _ = self._failures.get(address, (0, 0.0))
+            self._failures[address] = (failures + 1, time.monotonic() + LOGIN_LOCKOUT_S)
+
+    def reset(self, address: str | None) -> None:
+        """Clear the counter after a success.
+
+        @param address Client address, or None.
+        """
+        if not address:
+            return
+        with self._lock:
+            self._failures.pop(address, None)

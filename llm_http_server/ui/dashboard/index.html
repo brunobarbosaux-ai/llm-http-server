@@ -59,11 +59,40 @@
       <button type="button" data-mode-button="advanced">Advanced</button>
     </div>
     <a class="chat-link" href="/chat">Open chat</a>
+    <button type="button" class="button-sign-out" id="change-password" hidden>Change password</button>
     <button type="button" class="button-sign-out" data-sign-out hidden>Sign out</button>
     <button type="button" class="button-icon" id="theme-button" title="Toggle light and dark theme" aria-label="Toggle theme">◐</button>
   </header>
 
   <main>
+    <section class="card password-banner" id="password-banner" hidden aria-label="Account password">
+      <div class="password-banner-text">
+        <strong id="password-banner-title">Set a password for easier sign-in</strong>
+        <small id="password-banner-note">Right now the server only knows the access token. A password of at least 8 characters is easier to remember.</small>
+      </div>
+      <form id="password-form" novalidate>
+        <div id="password-current-row" hidden>
+          <label for="password-current">Current password</label>
+          <input id="password-current" type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false">
+        </div>
+        <div>
+          <label for="password-new">New password</label>
+          <input id="password-new" type="password" autocomplete="new-password" autocapitalize="off" spellcheck="false">
+        </div>
+        <div>
+          <label for="password-confirm">Repeat password</label>
+          <input id="password-confirm" type="password" autocomplete="new-password" autocapitalize="off" spellcheck="false">
+        </div>
+        <p id="password-error" class="password-error" role="alert"></p>
+        <div class="password-actions">
+          <button type="button" id="password-cancel">Cancel</button>
+          <button type="submit" id="password-save">Save password</button>
+        </div>
+      </form>
+      <div class="password-actions" id="password-prompt-actions">
+        <button type="button" id="password-open">Set password</button>
+      </div>
+    </section>
     <section class="card model-state" aria-label="Engine state">
       <div class="pills" id="pills">
         <span class="pill" data-state="idle">Idle</span>
