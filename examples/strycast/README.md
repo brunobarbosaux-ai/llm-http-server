@@ -1,0 +1,88 @@
+# Strycast + llama-swap adapter
+
+This example runs the `llm-http-server` dashboard (`/`) and chat (`/chat`) in front of an
+existing Strycast / Gufo stack managed by
+[llama-swap](https://github.com/mostlygeek/llama-swap).
+
+It is a fork addition by `brunobarbosaux-ai`; the `llm_http_server` package itself is
+unchanged from upstream `mavizao/llm-http-server` and remains Apache-2.0.
+
+## What the adapter does
+
+- `LlamaSwapEngine` implements the `llm_http_server.contract.Engine` interface:
+  - proxies `/v1/chat/completions` streaming to llama-swap (`STRYCAST_LLAMA_SWAP`,
+    default `http://127.0.0.1:8005`);
+  - maps `reasoning_content`, `content`, tool calls, `usage`, `timings` and Gufo
+    metrics (`x_strycast.metrics`) to `llm-http-server` events, so the dashboard shows
+    prefill/decode tok/s, TTFT, MTP acceptance and request history;
+  - counts tokens through Gufo `/tokenize` (`STRYCAST_GUFO`, default
+    `http://127.0.0.1:11284`) with an estimate fallback;
+  - reports live state from llama-swap `/running` and `/v1/models`.
+- `LlamaSwapSwitch` implements the model-switch controller:
+  - exposes only chat/text models from llama-swap's `/v1/models` catalog (image,
+    audio, video, embedding and reranker models are hidden);
+  - switches through `GET /upstream/<model>/` and waits for `/running` to report the
+    target model as `ready`, reporting progress through `installing_target` and
+    `starting_target` phases;
+  - refuses switches while a request is running or queued (409).
+
+## Run
+
+Install the package from this fork into a virtual environment and run the example:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -e ./llm-http-server
+
+# one-time token (chmod 600)
+mkdir -p data
+openssl rand -hex 24 > data/token.txt
+chmod 600 data/token.txt
+
+.venv/bin/python llm-http-server/examples/strycast/strycast_ui.py \
+  --port 11290 \
+  --host 0.0.0.0 \
+  --allow-external \
+  --allowed-hosts 10.10.1.201,localhost,127.0.0.1 \
+  --token-file data/token.txt \
+  --metrics-db data/metrics.sqlite
+```
+
+Open `http://<host>:11290/` for the dashboard or `/chat` for the chat. The login page
+asks for the token once and keeps a session cookie for 12 hours. `/health` is public.
+
+Environment variables:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `STRYCAST_LLAMA_SWAP` | `http://127.0.0.1:8005` | llama-swap base URL |
+| `STRYCAST_GUFO` | `http://127.0.0.1:11284` | Gufo / Strycast engine base URL (tokenization) |
+| `STRYCAST_METRICS_DB` | `strycast-ui-metrics.sqlite` | default value of `--metrics-db` |
+| `STRYCAST_UI_TOKEN` / `STRYCAST_API_TOKEN` / `HTTP_SERVE_API_TOKEN` | — | token read from environment when `--token-file` is not used |
+
+## Systemd user unit
+
+Copy [`strycast-ui.service`](strycast-ui.service) to
+`~/.config/systemd/user/strycast-ui.service`, adjust paths if your checkout lives
+elsewhere, then:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now strycast-ui.service
+```
+
+Logs: `journalctl --user -u strycast-ui -f`.
+
+## Network notes
+
+- Bind to loopback only (omit `--allow-external`/`--host`) and use an SSH tunnel if
+  you do not need LAN access. Otherwise keep `--token-file` and restrict
+  `--allowed-hosts` to the addresses clients use.
+- Traffic is plain HTTP; put a TLS reverse proxy in front on untrusted networks.
+- If a firewall (UFW, etc.) is enabled on the host, allow TCP `11290` for LAN clients.
+
+## Attribution
+
+Upstream: <https://github.com/mavizao/llm-http-server> (Apache-2.0).
+This example only adds an engine adapter and deployment notes; see the top-level
+`README.md` and `LICENSE` of the fork.

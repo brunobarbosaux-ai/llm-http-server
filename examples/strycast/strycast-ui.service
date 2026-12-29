@@ -1,0 +1,20 @@
+[Unit]
+Description=Strycast UI — Napkin-style dashboard and chat for Strycast/llama-swap
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/bruno/AI/services/strycast-ui
+ExecStart=/home/bruno/AI/services/strycast-ui/.venv/bin/python /home/bruno/AI/services/strycast-ui/llm-http-server/examples/strycast/strycast_ui.py \
+    --port 11290 \
+    --host 0.0.0.0 \
+    --allow-external \
+    --allowed-hosts 10.10.1.201,localhost,127.0.0.1 \
+    --token-file /home/bruno/AI/services/strycast-ui/data/token.txt \
+    --metrics-db /home/bruno/AI/services/strycast-ui/data/metrics.sqlite
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

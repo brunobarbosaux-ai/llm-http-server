@@ -1,5 +1,10 @@
 # llm-http-server
 
+> **Strycast fork:** this fork adds an adapter example in
+> [`examples/strycast/`](examples/strycast/README.md) that runs this dashboard and chat
+> in front of [llama-swap](https://github.com/mostlygeek/llama-swap) + Strycast (Gufo).
+> The `llm_http_server` package is unmodified from upstream.
+
 HTTP server for local inference engines. One package gives an engine:
 
 - the OpenAI API (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/models`);
