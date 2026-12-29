@@ -95,6 +95,63 @@ def _gufo_token_count(text: str) -> int | None:
     return None
 
 
+def _gufo_get(path: str, timeout: float = 1.5) -> Any:
+    """GET a JSON document from the active Gufo/Strycast engine."""
+    request = urllib.request.Request(GUFO + path, headers={"Accept": "application/json"}, method="GET")
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        raw = response.read()
+    return json.loads(raw.decode("utf-8")) if raw else None
+
+
+def _gufo_metrics(timeout: float = 1.5) -> dict[str, float]:
+    """Read the Gufo/llama.cpp counters used by the dashboard cards."""
+    request = urllib.request.Request(GUFO + "/metrics", headers={"Accept": "text/plain"}, method="GET")
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        text = response.read().decode("utf-8", "replace")
+    wanted = {
+        "gufo_prefix_cache_hits_total",
+        "gufo_prefix_cache_queries_total",
+        "llamacpp:prompt_tokens_cached_total",
+    }
+    values: dict[str, float] = {}
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        name, _, rest = line.partition(" ")
+        if name in wanted:
+            try:
+                values[name] = float(rest.strip())
+            except ValueError:
+                pass
+    return values
+
+
+def _find_resident_pid(model: str) -> int | None:
+    """Find the host PID of the Gufo process serving ``model`` (None when not visible)."""
+    if not model:
+        return None
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    marker = b"--served-model-name"
+    wanted = model.encode("utf-8")
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/cmdline", "rb") as handle:
+                parts = handle.read().split(b"\0")
+        except OSError:
+            continue
+        if not any(b"gufo" in part for part in parts) or marker not in parts:
+            continue
+        index = parts.index(marker)
+        if index + 1 < len(parts) and parts[index + 1] == wanted:
+            return int(entry)
+    return None
+
+
 def _label_context(context: int) -> str:
     return f"1 slot × {context:,} tokens"
 
@@ -123,6 +180,15 @@ class LlamaSwapEngine(Engine):
         self._context_used = 0
         self._last_model = "qwen4-35b-a3b"
         self._last_error: str | None = None
+        self._slots_ts = 0.0
+        self._slots: list[dict[str, Any]] = []
+        self._cache_ts = 0.0
+        self._cache_metrics: dict[str, float] = {}
+        self._pid_ts = 0.0
+        self._pid_model: str | None = None
+        self._pid: int | None = None
+        self._cache_reuses = 0
+        self._cache_reused_tokens = 0
 
     # ---------- llama-swap snapshots ----------
 
@@ -165,11 +231,26 @@ class LlamaSwapEngine(Engine):
                 return dict(self._running) if self._running else None
         snapshot = None
         try:
+            chat_ids = {model["id"] for model in self.chat_models()}
             status, data = _request_json("/running", timeout=3.0)
             if status == 200 and isinstance(data, dict):
                 running = data.get("running") or []
-                active = next((r for r in running if isinstance(r, dict)
-                               and r.get("state") in ("ready", "starting", "stopping")), None)
+                candidates: list[dict[str, Any]] = []
+                for wanted_state in ("ready", "starting", "stopping"):
+                    for entry in running:
+                        if not isinstance(entry, dict) or entry.get("state") != wanted_state:
+                            continue
+                        model_id = entry.get("model") or entry.get("id")
+                        if model_id and model_id in chat_ids:
+                            candidates.append(entry)
+                    if candidates:
+                        break
+                active = None
+                if candidates:
+                    with self._lock:
+                        last_model = self._last_model
+                    active = next((r for r in candidates
+                                   if (r.get("model") or r.get("id")) == last_model), candidates[0])
                 if active:
                     snapshot = {
                         "model": active.get("model") or active.get("id"),
@@ -181,6 +262,9 @@ class LlamaSwapEngine(Engine):
                 self._running = snapshot
                 self._running_ts = time.monotonic()
                 if snapshot and snapshot.get("model"):
+                    if snapshot["model"] != self._last_model:
+                        self._cache_reuses = 0
+                        self._cache_reused_tokens = 0
                     self._last_model = snapshot["model"]
                 self._last_error = None
         except Exception as error:
@@ -191,10 +275,66 @@ class LlamaSwapEngine(Engine):
         with self._lock:
             return dict(snapshot) if snapshot else None
 
+    def _slots_snapshot(self, force: bool = False) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        with self._lock:
+            if not force and now - self._slots_ts < 0.2:
+                return [dict(slot) for slot in self._slots]
+        slots: list[dict[str, Any]] = []
+        try:
+            data = _gufo_get("/slots", timeout=1.0)
+            if isinstance(data, list):
+                slots = [slot for slot in data if isinstance(slot, dict)]
+        except Exception:
+            slots = []
+        with self._lock:
+            self._slots = slots
+            self._slots_ts = time.monotonic()
+        return [dict(slot) for slot in slots]
+
+    def _active_slot(self) -> dict[str, Any] | None:
+        for slot in self._slots_snapshot():
+            if slot.get("is_processing") is True or (slot.get("id_task", -1) not in (-1, None)
+                                                     and slot.get("state") not in (0, None)):
+                return slot
+        return None
+
+    def _cache_snapshot(self, force: bool = False) -> dict[str, float] | None:
+        now = time.monotonic()
+        with self._lock:
+            if not force and now - self._cache_ts < 1.0:
+                return dict(self._cache_metrics) if self._cache_metrics else None
+        try:
+            values = _gufo_metrics()
+        except Exception:
+            values = None
+        with self._lock:
+            if values is not None:
+                self._cache_metrics = values
+                self._cache_ts = time.monotonic()
+            return dict(self._cache_metrics) if self._cache_metrics else None
+
+    def _resident_pid(self, model: str) -> int | None:
+        now = time.monotonic()
+        with self._lock:
+            if self._pid_model == model and now - self._pid_ts < 5.0:
+                return self._pid
+        pid = _find_resident_pid(model)
+        with self._lock:
+            self._pid_model = model
+            self._pid = pid
+            self._pid_ts = time.monotonic()
+        return pid
+
     def invalidate(self) -> None:
         with self._lock:
             self._models_ts = 0.0
             self._running_ts = 0.0
+            self._slots_ts = 0.0
+            self._cache_ts = 0.0
+            self._pid_ts = 0.0
+            self._cache_reuses = 0
+            self._cache_reused_tokens = 0
 
     # ---------- Engine API ----------
 
@@ -256,10 +396,40 @@ class LlamaSwapEngine(Engine):
             model_name = active_id
             context = DEFAULT_CONTEXT
         if current:
+            slot = self._active_slot()
+            if slot:
+                current = dict(current)
+                cache_tokens = slot.get("n_prompt_tokens_cache")
+                processed = slot.get("n_prompt_tokens_processed")
+                prompt_total = slot.get("n_prompt_tokens")
+                base = int(cache_tokens) if isinstance(cache_tokens, (int, float)) and not isinstance(cache_tokens, bool) else 0
+                if isinstance(processed, (int, float)) and not isinstance(processed, bool):
+                    processed = max(0, int(processed))
+                    current["base"] = base
+                    current["consumed"] = base + processed
+                else:
+                    processed = None
+                if isinstance(prompt_total, (int, float)) and not isinstance(prompt_total, bool) and prompt_total > 0:
+                    current["tokens"] = int(prompt_total)
+                next_tokens = slot.get("next_token")
+                decoded = None
+                if isinstance(next_tokens, list) and next_tokens and isinstance(next_tokens[0], dict):
+                    decoded = next_tokens[0].get("n_decoded")
+                if isinstance(decoded, (int, float)) and not isinstance(decoded, bool):
+                    current["output_tokens"] = int(decoded)
+                    if int(decoded) > 0:
+                        current["phase"] = "generating"
+                        current["progress"] = None
+                    else:
+                        current["phase"] = "reading"
+                        if processed is not None and isinstance(prompt_total, (int, float)) and prompt_total > 0:
+                            denom = max(int(prompt_total) - base, 1)
+                            current["progress"] = min(1.0, processed / denom)
             phase = current.get("phase") or "reading"
             state_name = "reading" if phase == "reading" else "generating"
         else:
             state_name = "error" if last_error else "idle"
+
         result: State = {
             "state": state_name,
             "context_used": context_used,
@@ -273,6 +443,44 @@ class LlamaSwapEngine(Engine):
                 "description": (info or {}).get("description") or (running or {}).get("description") or "",
             },
             "engine_version": "llama-swap/Strycast (Gufo)",
+        }
+
+        cache_values = self._cache_snapshot()
+        if cache_values is not None and any(
+                key in cache_values for key in ("gufo_prefix_cache_hits_total", "gufo_prefix_cache_queries_total",
+                                               "llamacpp:prompt_tokens_cached_total")):
+            hits = cache_values.get("gufo_prefix_cache_hits_total",
+                                    cache_values.get("llamacpp:prompt_tokens_cached_total", 0.0))
+            queried = cache_values.get("gufo_prefix_cache_queries_total")
+            with self._lock:
+                reuses = self._cache_reuses
+                local_reused = self._cache_reused_tokens
+            cache: dict[str, Any] = {
+                "available": True,
+                "mode": "slot",
+                "origin": "Gufo session prefix cache",
+                "reason": None,
+                "reuses": int(reuses),
+                "reused_tokens": max(int(hits), int(local_reused)),
+            }
+            if queried is not None:
+                cache["queried_tokens"] = int(queried)
+            result["prefix_cache"] = cache
+
+        pid = self._resident_pid(model_id)
+        if running and running.get("model") == model_id and running.get("state") == "ready":
+            session = "ready"
+        elif running and running.get("model") == model_id and running.get("state") == "starting":
+            session = "preparing"
+        elif (info or {}).get("loaded"):
+            session = "ready"
+        else:
+            session = "absent"
+        result["real_engine"] = {
+            "resident_pid": pid,
+            "contaminated": False if pid is not None else None,
+            "session": session,
+            "last_error": last_error,
         }
         if last_error:
             result["message"] = last_error
@@ -501,6 +709,9 @@ class LlamaSwapEngine(Engine):
                       "function_call": "tool_call"}.get(finish_reason or "stop", "end_turn")
             with self._lock:
                 self._context_used = prompt_tokens + out_tokens
+                if reused > 0:
+                    self._cache_reuses += 1
+                    self._cache_reused_tokens += reused
             yield {
                 "type": "end",
                 "reason": reason,

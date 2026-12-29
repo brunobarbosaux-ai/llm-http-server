@@ -17,7 +17,10 @@ unchanged from upstream `mavizao/llm-http-server` and remains Apache-2.0.
     prefill/decode tok/s, TTFT, MTP acceptance and request history;
   - counts tokens through Gufo `/tokenize` (`STRYCAST_GUFO`, default
     `http://127.0.0.1:11284`) with an estimate fallback;
-  - reports live state from llama-swap `/running` and `/v1/models`.
+  - reports live state from llama-swap `/running` and `/v1/models`, selecting only
+    chat/text models (sidecar TTS/ASR/image workers are ignored), and from Gufo
+    `/slots` and `/metrics`: live prefill/decode telemetry, prefix-cache reuse and
+    the resident Gufo PID.
 - `LlamaSwapSwitch` implements the model-switch controller:
   - exposes only chat/text models from llama-swap's `/v1/models` catalog (image,
     audio, video, embedding and reranker models are hidden);
