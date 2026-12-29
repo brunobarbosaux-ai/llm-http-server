@@ -1058,8 +1058,8 @@
   /**
    * Fill the last request, the resident weights and the prefix cache.
    * @returns {void}
-   * @llmdoc A number that was not recorded leaves the strip. The cache comes from `state.prefix_cache`, and the reuse of the
-   *         last request from its row in `/api/requests`.
+   * @llmdoc A number that was not recorded leaves the strip. The cache comes from `state.prefix_cache`; the reuse of the
+   *         last request comes from its row in `/api/requests` or from the engine's last-request counters.
    */
   function renderSummary() {
     const r = lastFinished();
@@ -1081,9 +1081,33 @@
 
     const est = panel.engineState;
     const engine = est?.real_engine;
+    const resident = el('resident-weights');
+    const residentDetail = el('resident-detail');
     let residentText;
+    let residentNote = '';
     if (!engine) {
       residentText = est ? 'No resident (simulated engine)' : '—';
+    } else if (engine.resident_worker || engine.resident_check || engine.resident_model) {
+      const worker = engine.resident_worker || 'Worker';
+      const model = engine.resident_model || '';
+      const pid = engine.resident_pid;
+      if (pid === null || pid === undefined) {
+        if (!model && engine.session !== 'preparing') {
+          residentText = 'No model loaded';
+        } else {
+          residentText = model || 'Resident model';
+          residentNote = engine.session === 'preparing' ? `${worker} starting…` : `${worker} process not found`;
+        }
+      } else {
+        let status;
+        if (engine.contaminated === true) status = 'held after failure';
+        else if (engine.session === 'preparing') status = 'starting';
+        else if (engine.resident_check === 'process') status = 'verified via process';
+        else if (engine.contaminated === false) status = 'verified via channel';
+        else status = 'channel not read yet';
+        residentText = model || `PID ${pid}`;
+        residentNote = `${worker} PID ${pid} · ${status}`;
+      }
     } else if (engine.resident_pid === null || engine.resident_pid === undefined) {
       residentText = engine.contaminated === true
         ? 'Worker unavailable · held after failure'
@@ -1096,7 +1120,8 @@
           : 'channel not read yet';
       residentText = `PID ${engine.resident_pid} · ${status}`;
     }
-    el('resident-weights').textContent = residentText;
+    resident.textContent = residentText;
+    residentDetail.textContent = residentNote;
     renderCache(est?.prefix_cache, r);
   }
 
@@ -1105,8 +1130,9 @@
    * @param {Object|undefined} cache `state.prefix_cache`.
    * @param {Object|undefined} r Last finished request.
    * @returns {void}
-   * @llmdoc On: mode, reuse of the last request, nodes of the Radix tree, slots holding a prefix and totals since the load.
-   *         Off: "Off" with the reason of the server in the tooltip. Without the block: "—" (the engine does not report it).
+   * @llmdoc On: mode, reuse of the last request (engine counters or `/api/requests` row), nodes of the Radix tree, slots
+   *         holding a prefix and token totals since the load. Off: "Off" with the reason of the server in the tooltip.
+   *         Without the block: "—" (the engine does not report it).
    */
   function renderCache(cache, r) {
     const tag = el('cache-tag');
@@ -1127,19 +1153,38 @@
       detail.textContent = 'Every request recomputes the full prompt.';
       return;
     }
-    const prompt = number(r?.prompt);
-    const reused = number(r?.reused);
-    main.innerHTML = r && prompt !== null && reused !== null
+    let prompt = number(r?.prompt);
+    let reused = number(r?.reused);
+    const cachePrompt = number(cache.last_prompt_tokens);
+    const cacheReused = number(cache.last_reused_tokens);
+    if (cachePrompt !== null && cacheReused !== null) {
+      const cacheTime = instant(cache.last_request_time);
+      const rowTime = instant(r?.time);
+      if (rowTime === null || cacheTime === null || cacheTime >= rowTime) {
+        prompt = cachePrompt;
+        reused = cacheReused;
+      }
+    }
+    main.innerHTML = prompt !== null && reused !== null
       ? `Last request: <span class="num">${format(reused, 0)}</span> of <span class="num">${format(prompt, 0)}</span> prompt tokens reused` +
         (prompt > 0 ? ` <small>(${format((reused / prompt) * 100, 0)}%)</small>` : '')
       : 'Last request: —';
-    const parts = [cache.mode === 'slot' ? 'Radix tree, per slot' : cache.mode === 'session' ? 'Session prefix' : 'Prefix reuse'];
+    const parts = [cache.mode_label || (cache.mode === 'slot' ? 'Radix tree, per slot' : cache.mode === 'session' ? 'Session prefix' : 'Prefix reuse')];
     const positions = Array.isArray(cache.positions_per_slot) ? cache.positions_per_slot.map(number) : null;
     if (number(cache.radix_nodes) !== null) parts.push(`${format(number(cache.radix_nodes), 0)} Radix nodes`);
     if (positions) parts.push(`${positions.filter((p) => p > 0).length}/${positions.length} slots holding a prefix`);
     else if (number(cache.saved_position) !== null) parts.push(`${formatTokens(number(cache.saved_position))} tokens stored`);
     if (number(cache.reuses) !== null) {
       parts.push(`${format(number(cache.reuses), 0)} hits · ${formatTokens(number(cache.reused_tokens))} tokens since load`);
+    }
+    const queried = number(cache.queried_tokens);
+    const reusedTotal = number(cache.reused_tokens);
+    if (queried !== null && reusedTotal !== null) {
+      parts.push(queried > 0
+        ? `${formatTokens(reusedTotal)} of ${formatTokens(queried)} prompt tokens reused since load (${format((reusedTotal / queried) * 100, 0)}%)`
+        : 'no cache queries since load');
+    } else if (reusedTotal !== null && number(cache.reuses) === null) {
+      parts.push(`${formatTokens(reusedTotal)} tokens reused since load`);
     }
     detail.textContent = parts.join(' · ');
   }

@@ -25,6 +25,13 @@ unchanged from upstream `mavizao/llm-http-server` and remains Apache-2.0.
     dashboard live charts cover production traffic that bypasses the UI. Gufo's
     `prompt_ms`/`predicted_ms` rates fill prefill and decode phases shorter than
     the 1 s live-throughput sampling tick.
+  - fills the dashboard cards from Gufo: **Resident weights** shows the active model
+    and the Gufo host PID found via `/proc/*/cmdline` (`verified via process`);
+    **Prefix cache (KV)** shows the last request's reused/prompt tokens (from Gufo
+    `/slots`, falling back to the UI request row) and the cumulative
+    `gufo_prefix_cache_hits_total` / `gufo_prefix_cache_queries_total` token ratio
+    since Gufo started. Gufo exposes no Radix-node or per-slot stored-position
+    counters, so those upstream fields are not reported.
 - `LlamaSwapSwitch` implements the model-switch controller:
   - exposes only chat/text models from llama-swap's `/v1/models` catalog (image,
     audio, video, embedding and reranker models are hidden);

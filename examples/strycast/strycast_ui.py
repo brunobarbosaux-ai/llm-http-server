@@ -191,6 +191,10 @@ class LlamaSwapEngine(Engine):
         self._pid: int | None = None
         self._cache_reuses = 0
         self._cache_reused_tokens = 0
+        self._cache_last_task: tuple[int, Any] | None = None
+        self._cache_last_prompt: int | None = None
+        self._cache_last_reused: int | None = None
+        self._cache_last_time: float | None = None
 
     # ---------- llama-swap snapshots ----------
 
@@ -267,6 +271,10 @@ class LlamaSwapEngine(Engine):
                     if snapshot["model"] != self._last_model:
                         self._cache_reuses = 0
                         self._cache_reused_tokens = 0
+                        self._cache_last_task = None
+                        self._cache_last_prompt = None
+                        self._cache_last_reused = None
+                        self._cache_last_time = None
                     self._last_model = snapshot["model"]
                 self._last_error = None
         except Exception as error:
@@ -347,6 +355,10 @@ class LlamaSwapEngine(Engine):
             self._pid_ts = 0.0
             self._cache_reuses = 0
             self._cache_reused_tokens = 0
+            self._cache_last_task = None
+            self._cache_last_prompt = None
+            self._cache_last_reused = None
+            self._cache_last_time = None
 
     # ---------- Engine API ----------
 
@@ -436,6 +448,17 @@ class LlamaSwapEngine(Engine):
                     processed = None
                 if isinstance(prompt_total, (int, float)) and not isinstance(prompt_total, bool) and prompt_total > 0:
                     current["tokens"] = int(prompt_total)
+                    slot_active = (slot.get("is_processing") is True
+                                   or (slot.get("id_task", slot.get("task_id", -1)) not in (-1, None)
+                                       and slot.get("state") not in (0, None)))
+                    if slot_active and isinstance(cache_tokens, (int, float)) and not isinstance(cache_tokens, bool):
+                        task_key = (int(slot.get("id", 0)), slot.get("id_task", slot.get("task_id")))
+                        with self._lock:
+                            if task_key != self._cache_last_task:
+                                self._cache_last_task = task_key
+                                self._cache_last_time = time.time()
+                            self._cache_last_prompt = int(prompt_total)
+                            self._cache_last_reused = max(0, int(cache_tokens))
                 prompt_ms = slot.get("prompt_ms")
                 if (isinstance(processed, int) and processed > 0 and isinstance(prompt_ms, (int, float))
                         and not isinstance(prompt_ms, bool) and prompt_ms > 0):
@@ -484,22 +507,32 @@ class LlamaSwapEngine(Engine):
         if cache_values is not None and any(
                 key in cache_values for key in ("gufo_prefix_cache_hits_total", "gufo_prefix_cache_queries_total",
                                                "llamacpp:prompt_tokens_cached_total")):
-            hits = cache_values.get("gufo_prefix_cache_hits_total",
-                                    cache_values.get("llamacpp:prompt_tokens_cached_total", 0.0))
             queried = cache_values.get("gufo_prefix_cache_queries_total")
             with self._lock:
-                reuses = self._cache_reuses
                 local_reused = self._cache_reused_tokens
+                last_prompt = self._cache_last_prompt
+                last_reused = self._cache_last_reused
+                last_time = self._cache_last_time
+            hits = cache_values.get("gufo_prefix_cache_hits_total")
+            if hits is None:
+                hits = cache_values.get("llamacpp:prompt_tokens_cached_total")
+            if hits is None:
+                hits = float(local_reused)
             cache: dict[str, Any] = {
                 "available": True,
-                "mode": "slot",
+                "mode": "session",
+                "mode_label": "Gufo session prefix cache",
                 "origin": "Gufo session prefix cache",
                 "reason": None,
-                "reuses": int(reuses),
-                "reused_tokens": max(int(hits), int(local_reused)),
+                "reused_tokens": int(hits),
             }
             if queried is not None:
                 cache["queried_tokens"] = int(queried)
+            if last_prompt is not None and last_reused is not None:
+                cache["last_prompt_tokens"] = int(last_prompt)
+                cache["last_reused_tokens"] = int(last_reused)
+                if last_time is not None:
+                    cache["last_request_time"] = float(last_time)
             result["prefix_cache"] = cache
 
         pid = self._resident_pid(model_id)
@@ -513,6 +546,9 @@ class LlamaSwapEngine(Engine):
             session = "absent"
         result["real_engine"] = {
             "resident_pid": pid,
+            "resident_model": model_id if (pid is not None or session in ("ready", "preparing")) and model_id else None,
+            "resident_worker": "Gufo",
+            "resident_check": "process",
             "contaminated": False if pid is not None else None,
             "session": session,
             "last_error": last_error,
