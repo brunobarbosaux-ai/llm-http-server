@@ -120,17 +120,29 @@ def test_password_status_set_and_sign_in(password_server) -> None:
     """The status route follows the password, the session route opens a cookie with it and refuses a wrong one."""
     server, _ = password_server
     status, _, body = http_request(server, "GET", "/api/password/status")
-    assert status == 200 and json.loads(body) == {"set": False}
+    assert status == 200 and json.loads(body) == {"set": False, "available": True}
     status, _, _ = http_request(server, "POST", "/api/password",
                                 {"password": "first-password", "confirm": "first-password"},
                                 headers={"X-Local-Request": "1"})
     assert status == 204
     status, _, body = http_request(server, "GET", "/api/password/status")
-    assert json.loads(body) == {"set": True}
+    assert json.loads(body) == {"set": True, "available": True}
     status, headers, _ = http_request(server, "POST", "/api/session", {"password": "first-password"})
     assert status == 204 and "set-cookie" in headers
     status, _, _ = http_request(server, "POST", "/api/session", {"password": "not-it"})
     assert status == 401
+
+
+def test_password_status_reports_unavailable_without_a_file() -> None:
+    """A server started without a password file says the feature is off and refuses to set one."""
+    engine, registry = FakeEngine(), FakeRegistry()
+    with running_server(engine, registry) as server:  # no password_file
+        status, _, body = http_request(server, "GET", "/api/password/status")
+        assert status == 200 and json.loads(body) == {"set": False, "available": False}
+        status, _, _ = http_request(server, "POST", "/api/password",
+                                    {"password": "first-password", "confirm": "first-password"},
+                                    headers={"X-Local-Request": "1"})
+        assert status == 503
 
 
 def test_set_password_validates_the_body_and_the_local_header(password_server) -> None:

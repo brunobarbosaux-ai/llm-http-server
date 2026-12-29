@@ -403,6 +403,14 @@ class PasswordStore:
         self._path = path
         self._lock = threading.Lock()
 
+    @property
+    def available(self) -> bool:
+        """Say whether a password file is configured for this store.
+
+        @return True when the store has a path to read and write, so a password can be set.
+        """
+        return bool(self._path)
+
     def is_set(self) -> bool:
         """Say whether a password exists.
 

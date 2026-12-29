@@ -923,15 +923,16 @@ def register_session_routes(routes: Routes, policy: Policy, sessions: Callable[[
         return {"status": 204, "headers": {"Set-Cookie": cookie, "Cache-Control": "no-store"}, "bytes": b""}
 
     def password_status(context: dict[str, Any]) -> dict[str, Any]:
-        """`GET /api/password/status`: say whether a human password is set."""
-        return _json(200, {"set": bool(password_store is not None and password_store.is_set())})
+        """`GET /api/password/status`: say whether a human password is set and whether the feature is on."""
+        available = password_store is not None and password_store.available
+        return _json(200, {"set": bool(available and password_store.is_set()), "available": available})
 
     def set_password(context: dict[str, Any]) -> dict[str, Any]:
         """`POST /api/password`: set the first password, or change it when one already exists."""
         refusal = local_request_refusal(context, "change the password")
         if refusal is not None:
             return refusal
-        if password_store is None:
+        if password_store is None or not password_store.available:
             return _json(503, {"error": "this server has no password file configured"})
         body = context["body"]
         if not isinstance(body, dict):

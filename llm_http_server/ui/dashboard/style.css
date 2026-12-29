@@ -172,30 +172,18 @@ button {
 .button-sign-out:disabled { opacity: 0.5; cursor: wait; }
 .button-sign-out[hidden] { display: none; }
 
-/* ---------- Password banner ---------- */
-.password-banner { display: grid; gap: 10px; border-color: color-mix(in srgb, var(--highlight) 40%, var(--card-border)); }
-.password-banner[hidden] { display: none; }
-.password-banner-text { display: grid; gap: 2px; }
-.password-banner-text strong { font-size: 13px; font-weight: 650; color: var(--text); }
-.password-banner-text small { font-size: 11.5px; color: var(--text-3); }
-#password-form { display: grid; gap: 8px; }
-#password-form[hidden] { display: none; }
-#password-form label { display: block; font-size: 11px; font-weight: 600; color: var(--text-2); margin-bottom: 3px; }
-#password-form input {
-  width: 100%; max-width: 340px; min-height: 34px; padding: 6px 10px; font: inherit; font-size: 13px; color: inherit;
+/* ---------- Password dialog ---------- */
+/* The dialog chrome (`.modal-app`, box, title, content, action bar and buttons) comes from `common/modal.css`; only the
+   note and the fields are styled here, so the dialog follows the dashboard theme like the shared dialogs do. */
+.password-dialog-note { margin: 0; color: var(--text-2); font-size: 12.5px; line-height: 1.5; }
+#password-form { display: grid; gap: 10px; }
+.password-field label { display: block; font-size: 11px; font-weight: 600; color: var(--text-2); margin-bottom: 3px; }
+.password-field input {
+  width: 100%; min-height: 34px; padding: 6px 10px; font: inherit; font-size: 13px; color: inherit;
   border: 1px solid var(--card-border); border-radius: 8px; background: var(--background-2);
 }
-#password-form input:focus-visible { outline: 2px solid var(--highlight); outline-offset: 1px; }
+.password-field input:focus-visible { outline: 2px solid var(--highlight); outline-offset: 1px; }
 .password-error { min-height: 1em; margin: 0; font-size: 11.5px; color: var(--danger); }
-.password-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-.password-actions button {
-  padding: 6px 12px; border: 1px solid var(--card-border); border-radius: 8px; background: transparent;
-  color: var(--text-2); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
-}
-.password-actions button[type="submit"] { border-color: var(--highlight); background: var(--highlight); color: var(--highlight-text, #0c1428); }
-.password-actions button:hover:not(:disabled) { border-color: var(--highlight); color: var(--text); }
-.password-actions button[type="submit"]:hover:not(:disabled) { color: var(--highlight-text, #0c1428); filter: brightness(1.06); }
-.password-actions button:disabled { opacity: 0.5; cursor: wait; }
 
 /* ---------- Body ---------- */
 main { padding: 14px 20px 32px; max-width: 1500px; margin: 0 auto; display: grid; gap: 12px; }

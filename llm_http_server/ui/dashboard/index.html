@@ -59,40 +59,12 @@
       <button type="button" data-mode-button="advanced">Advanced</button>
     </div>
     <a class="chat-link" href="/chat">Open chat</a>
-    <button type="button" class="button-sign-out" id="change-password" hidden>Change password</button>
+    <button type="button" class="button-sign-out" id="password-button" hidden>Set password</button>
     <button type="button" class="button-sign-out" data-sign-out hidden>Sign out</button>
     <button type="button" class="button-icon" id="theme-button" title="Toggle light and dark theme" aria-label="Toggle theme">◐</button>
   </header>
 
   <main>
-    <section class="card password-banner" id="password-banner" hidden aria-label="Account password">
-      <div class="password-banner-text">
-        <strong id="password-banner-title">Set a password for easier sign-in</strong>
-        <small id="password-banner-note">Right now the server only knows the access token. A password of at least 8 characters is easier to remember.</small>
-      </div>
-      <form id="password-form" novalidate>
-        <div id="password-current-row" hidden>
-          <label for="password-current">Current password</label>
-          <input id="password-current" type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false">
-        </div>
-        <div>
-          <label for="password-new">New password</label>
-          <input id="password-new" type="password" autocomplete="new-password" autocapitalize="off" spellcheck="false">
-        </div>
-        <div>
-          <label for="password-confirm">Repeat password</label>
-          <input id="password-confirm" type="password" autocomplete="new-password" autocapitalize="off" spellcheck="false">
-        </div>
-        <p id="password-error" class="password-error" role="alert"></p>
-        <div class="password-actions">
-          <button type="button" id="password-cancel">Cancel</button>
-          <button type="submit" id="password-save">Save password</button>
-        </div>
-      </form>
-      <div class="password-actions" id="password-prompt-actions">
-        <button type="button" id="password-open">Set password</button>
-      </div>
-    </section>
     <section class="card model-state" aria-label="Engine state">
       <div class="pills" id="pills">
         <span class="pill" data-state="idle">Idle</span>
@@ -231,6 +203,40 @@
 
     <div class="footer">Live over SSE every 1 s at <span class="num">/api/metrics</span> · <span id="source-footer">local server</span></div>
   </main>
+
+  <!--
+    Password dialog: set the first password, or change it. Opened on load while no password exists (unless it was closed
+    in this tab), and from the header button afterwards. The chrome classes come from `common/modal.css`; the fields below
+    are styled in `style.css`. The submit button sits in the action bar and joins the form through `form=`.
+  -->
+  <dialog id="password-dialog" class="modal-app" aria-labelledby="password-dialog-title">
+    <div class="modal-app-box">
+      <h2 class="modal-app-title" id="password-dialog-title">Set a password</h2>
+      <div class="modal-app-content">
+        <p class="password-dialog-note" id="password-dialog-note">Right now the server only knows the access token. A
+          password of at least 8 characters is easier to remember.</p>
+        <form id="password-form" novalidate>
+          <div class="password-field" id="password-current-row" hidden>
+            <label for="password-current">Current password</label>
+            <input id="password-current" type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false">
+          </div>
+          <div class="password-field">
+            <label for="password-new">New password</label>
+            <input id="password-new" type="password" autocomplete="new-password" autocapitalize="off" spellcheck="false">
+          </div>
+          <div class="password-field">
+            <label for="password-confirm">Repeat password</label>
+            <input id="password-confirm" type="password" autocomplete="new-password" autocapitalize="off" spellcheck="false">
+          </div>
+          <p id="password-error" class="password-error" role="alert"></p>
+        </form>
+      </div>
+      <div class="modal-app-actions">
+        <button type="button" class="modal-app-button modal-app-button-secondary" id="password-cancel">Not now</button>
+        <button type="submit" class="modal-app-button modal-app-button-primary" id="password-save" form="password-form">Save password</button>
+      </div>
+    </div>
+  </dialog>
 
   <script src="sample_data.js?v={{ASSET_VERSION}}"></script>
   <script src="charts.js?v={{ASSET_VERSION}}"></script>

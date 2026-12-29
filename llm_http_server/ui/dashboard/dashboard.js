@@ -2275,45 +2275,78 @@
   /* ---------- Account password ---------- */
 
   let passwordSetState = false;
+  let passwordDialog = null;
+  let passwordDialogBackdrop = false;
 
   /**
-   * Show the password form of the banner, in setup or change mode.
-   * @param {boolean} changing True to ask for the current password too.
+   * Tell whether the setup prompt was already closed in this tab.
+   * @returns {boolean} True when the user closed the dialog without setting a password in this tab session.
+   * @llmdoc The mark lives in `sessionStorage`, so it stays closed across reloads of the same tab but comes back in a
+   *         new session (a new tab, or after the browser closed) until a password is set.
+   */
+  function passwordPromptDismissed() {
+    try { return sessionStorage.getItem(window.SessionApp.key('password.prompt.dismissed')) === '1'; }
+    catch (error) { return false; }
+  }
+
+  /**
+   * Remember that the setup prompt was closed in this tab.
    * @returns {void}
    */
-  function showPasswordForm(changing) {
-    el('password-prompt-actions').hidden = true;
-    el('password-form').hidden = false;
-    el('password-current-row').hidden = !changing;
-    el('password-banner-title').textContent = changing ? 'Change your password' : 'Set a password for easier sign-in';
-    el('password-banner-note').textContent = changing
+  function markPasswordPromptDismissed() {
+    try { sessionStorage.setItem(window.SessionApp.key('password.prompt.dismissed'), '1'); }
+    catch (error) { /* no storage: the prompt shows again on the next load */ }
+  }
+
+  /**
+   * Forget the closed mark, so the prompt can show again on the next load.
+   * @returns {void}
+   */
+  function clearPasswordPromptDismissed() {
+    try { sessionStorage.removeItem(window.SessionApp.key('password.prompt.dismissed')); }
+    catch (error) { /* no storage: nothing to forget */ }
+  }
+
+  /**
+   * Open the password dialog in setup or change mode.
+   * @param {boolean} changing True to ask for the current password too.
+   * @returns {void}
+   * @llmdoc Clears the fields and the error, sets the title, the note and the focus. Does nothing when the dialog is
+   *         already open, so a second request never stacks.
+   */
+  function openPasswordDialog(changing) {
+    if (!passwordDialog || passwordDialog.open) return;
+    el('password-dialog-title').textContent = changing ? 'Change your password' : 'Set a password';
+    el('password-dialog-note').textContent = changing
       ? 'Enter the current password and the new one.'
       : 'Right now the server only knows the access token. A password of at least 8 characters is easier to remember.';
+    el('password-current-row').hidden = !changing;
     el('password-current').value = '';
     el('password-new').value = '';
     el('password-confirm').value = '';
     el('password-error').textContent = '';
+    el('password-save').disabled = false;
+    passwordDialog.showModal();
     (changing ? el('password-current') : el('password-new')).focus();
   }
 
   /**
-   * Close the password form, back to the setup prompt or to a hidden banner.
+   * Close the dialog and remember that the prompt was closed in this tab.
    * @returns {void}
+   * @llmdoc Used by "Not now", by Esc and by a click on the backdrop. A successful save closes the dialog without this
+   *         mark, so the next load does not treat it as a dismissal.
    */
-  function hidePasswordForm() {
-    el('password-form').hidden = true;
-    el('password-current-row').hidden = true;
-    if (passwordSetState) {
-      el('password-banner').hidden = true;
-    } else {
-      el('password-prompt-actions').hidden = false;
-    }
+  function dismissPasswordDialog() {
+    markPasswordPromptDismissed();
+    if (passwordDialog.open) passwordDialog.close();
   }
 
   /**
-   * Read whether a password is set and show the banner or the change button accordingly.
+   * Read whether a password is set and whether the feature is on, show the header button, and open the prompt on the
+   * first load while no password exists.
    * @returns {Promise<void>}
-   * @llmdoc A failure keeps the banner hidden; the sample mode has no server to ask.
+   * @llmdoc A failure keeps the button hidden; the sample mode has no server to ask. The prompt opens by itself only when
+   *         it was not closed in this tab and no other dialog is open, so it never stacks on a switch.
    */
   async function refreshPasswordStatus() {
     if (window.EXAMPLE_APP) return; // the sample mode has no server to ask
@@ -2323,12 +2356,14 @@
     } catch (error) {
       return;
     }
+    const available = Boolean(status && status.available);
     passwordSetState = Boolean(status && status.set);
-    el('change-password').hidden = !passwordSetState;
-    el('password-banner').hidden = passwordSetState;
-    if (!passwordSetState) {
-      el('password-prompt-actions').hidden = false;
-      el('password-form').hidden = true;
+    const button = el('password-button');
+    button.hidden = !available;
+    button.textContent = passwordSetState ? 'Change password' : 'Set password';
+    if (available && !passwordSetState && !passwordPromptDismissed() &&
+        !(window.ModalApp && window.ModalApp.isOpen())) {
+      openPasswordDialog(false);
     }
   }
 
@@ -2337,7 +2372,7 @@
    * @param {Event} event Submit of the form.
    * @returns {Promise<void>}
    * @llmdoc The `X-Local-Request: 1` header is required by the route; the browser check of the length only avoids a round
-   *         trip, the server validates again.
+   *         trip, the server validates again. On success the dialog closes and the header button becomes "Change password".
    */
   async function savePassword(event) {
     event.preventDefault();
@@ -2366,8 +2401,9 @@
       });
       if (answer.ok) {
         passwordSetState = true;
-        el('change-password').hidden = false;
-        el('password-banner').hidden = true;
+        clearPasswordPromptDismissed();
+        el('password-button').textContent = 'Change password';
+        if (passwordDialog.open) passwordDialog.close();
         return;
       }
       const data = await answer.json().catch(() => null);
@@ -2379,17 +2415,25 @@
   }
 
   /**
-   * Bind the password banner and read its state once.
+   * Bind the password dialog and read its state once.
    * @returns {void}
    */
-  function initPasswordBanner() {
-    el('password-open').addEventListener('click', () => showPasswordForm(false));
-    el('change-password').addEventListener('click', () => {
-      el('password-banner').hidden = false;
-      showPasswordForm(true);
-    });
-    el('password-cancel').addEventListener('click', hidePasswordForm);
+  function initPassword() {
+    passwordDialog = el('password-dialog');
+    el('password-button').addEventListener('click', () => openPasswordDialog(passwordSetState));
+    el('password-cancel').addEventListener('click', dismissPasswordDialog);
     el('password-form').addEventListener('submit', savePassword);
+    passwordDialog.addEventListener('cancel', (event) => {
+      event.preventDefault(); // stop the default close so the dismissal is recorded first
+      dismissPasswordDialog();
+    });
+    // A click on the backdrop (the dialog itself, not the box) closes and records the dismissal, like the shared dialogs;
+    // the mousedown check keeps a text-selection drag from closing it by accident.
+    passwordDialog.addEventListener('mousedown', (event) => { passwordDialogBackdrop = event.target === passwordDialog; });
+    passwordDialog.addEventListener('click', (event) => {
+      if (event.target === passwordDialog && passwordDialogBackdrop) dismissPasswordDialog();
+      passwordDialogBackdrop = false;
+    });
     refreshPasswordStatus();
   }
 
@@ -2454,7 +2498,7 @@
     if (window.EXAMPLE_APP) el('source-footer').textContent = 'sample data (simulated in the browser)';
 
     applyMode(document.documentElement.dataset.mode === 'advanced' ? 'advanced' : 'basic');
-    initPasswordBanner();
+    initPassword();
     connect();
     setInterval(watch, 1000);
     loadHistory();

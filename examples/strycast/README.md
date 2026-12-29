@@ -71,11 +71,13 @@ The server always keeps the access token (`data/token.txt`); it is the API key f
 (`Authorization: Bearer …`) and the way to recover the account. On top of it you can set a
 human password:
 
-- On the first visit the login page asks for the token. After signing in, the dashboard shows a
-  banner offering to set a password (at least 8 characters, letters, digits and symbols such as
-  `. , / & ^ % $`). The banner stays until a password is set.
+- On the first visit the login page asks for the token. After signing in, the dashboard opens a
+  dialog offering to set a password (at least 8 characters, letters, digits and symbols such as
+  `. , / & ^ % $`). The dialog reopens on each new browser session until a password is set; closing
+  it with *Not now*, Esc or a click outside keeps it away for the rest of that tab.
 - Once a password exists, the login page asks for it, with a *use access token instead* link for
-  recovery. The dashboard header has a *Change password* button.
+  recovery. The dashboard header has a *Set password* / *Change password* button that reopens the
+  dialog.
 - The password is stored hashed (PBKDF2-HMAC-SHA256) in `data/password.json` (chmod 600); the file
   is created when you first set it. Sign-in attempts are rate-limited per client address.
 - Sessions last 12 hours and are kept in `data/sessions.sqlite`, so a service restart does not sign
