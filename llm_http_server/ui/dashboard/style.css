@@ -184,6 +184,8 @@ button {
 }
 .password-field input:focus-visible { outline: 2px solid var(--highlight); outline-offset: 1px; }
 .password-error { min-height: 1em; margin: 0; font-size: 11.5px; color: var(--danger); }
+/* The forced gate hides "Not now"; make sure the hidden attribute wins over the button's own display. */
+#password-cancel[hidden] { display: none; }
 
 /* ---------- Body ---------- */
 main { padding: 14px 20px 32px; max-width: 1500px; margin: 0 auto; display: grid; gap: 12px; }

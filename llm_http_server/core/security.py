@@ -284,7 +284,8 @@ class Sessions:
         """
         self.cookie_name = f"{prefix}_session_{port}"
         self._lock = threading.Lock()
-        self._valid: dict[str, float] = {}
+        # id -> (expires_at, opened_with_token, cleared); `cleared` lifts the gate of a token session.
+        self._sessions: dict[str, tuple[float, bool, bool]] = {}
         self._connection: sqlite3.Connection | None = None
         if database:
             try:
@@ -292,35 +293,48 @@ class Sessions:
                 self._connection.execute("PRAGMA journal_mode=WAL")
                 self._connection.execute(
                     "CREATE TABLE IF NOT EXISTS browser_sessions (id TEXT PRIMARY KEY, expires_at REAL NOT NULL)")
+                self._migrate()
                 now = time.time()
-                for identifier, expires_at in self._connection.execute(
-                        "SELECT id, expires_at FROM browser_sessions WHERE expires_at > ?", (now,)):
-                    self._valid[identifier] = expires_at
+                for identifier, expires_at, opened_with, cleared in self._connection.execute(
+                        "SELECT id, expires_at, opened_with, cleared FROM browser_sessions WHERE expires_at > ?",
+                        (now,)):
+                    self._sessions[identifier] = (expires_at, opened_with == "token", bool(cleared))
                 self._connection.execute("DELETE FROM browser_sessions WHERE expires_at <= ?", (now,))
             except sqlite3.Error:
                 self._connection = None  # a broken sessions file must not stop the server: fall back to memory
 
-    def open(self) -> str:
+    def _migrate(self) -> None:
+        """Add the columns of the token gate to an older sessions file. The caller holds no lock yet."""
+        columns = {row[1] for row in self._connection.execute("PRAGMA table_info(browser_sessions)")}
+        if "opened_with" not in columns:
+            self._connection.execute(
+                "ALTER TABLE browser_sessions ADD COLUMN opened_with TEXT NOT NULL DEFAULT 'password'")
+        if "cleared" not in columns:
+            self._connection.execute("ALTER TABLE browser_sessions ADD COLUMN cleared INTEGER NOT NULL DEFAULT 0")
+
+    def open(self, is_token: bool = False) -> str:
         """Open a session.
 
+        @param is_token True when the session was opened with the access token, which gates it until a password is set.
         @return Value of the `Set-Cookie` header.
         """
         identifier = secrets.token_urlsafe(32)
         expires_at = time.time() + SESSION_LIFETIME_S
         with self._lock:
             self._sweep()
-            while len(self._valid) >= MAX_SESSIONS:
-                del self._valid[next(iter(self._valid))]
-            self._valid[identifier] = expires_at
-            self._write("INSERT OR REPLACE INTO browser_sessions (id, expires_at) VALUES (?, ?)",
-                        (identifier, expires_at))
+            while len(self._sessions) >= MAX_SESSIONS:
+                del self._sessions[next(iter(self._sessions))]
+            self._sessions[identifier] = (expires_at, is_token, False)
+            self._write("INSERT OR REPLACE INTO browser_sessions (id, expires_at, opened_with, cleared) "
+                        "VALUES (?, ?, ?, ?)",
+                        (identifier, expires_at, "token" if is_token else "password", 0))
         return (f"{self.cookie_name}={identifier}; Path=/; Max-Age={int(SESSION_LIFETIME_S)}; HttpOnly; "
                 "SameSite=Strict")
 
     def _sweep(self) -> None:
         """Drop the expired sessions of memory and of the database. The caller holds the lock."""
         now = time.time()
-        self._valid = {i: end for i, end in self._valid.items() if end > now}
+        self._sessions = {i: rec for i, rec in self._sessions.items() if rec[0] > now}
         self._write("DELETE FROM browser_sessions WHERE expires_at <= ?", (now,))
 
     def _write(self, sql: str, parameters: tuple) -> None:
@@ -356,7 +370,37 @@ class Sessions:
         if identifier is None:
             return False
         with self._lock:
-            return self._valid.get(identifier, 0.0) > time.time()
+            record = self._sessions.get(identifier)
+            return record is not None and record[0] > time.time()
+
+    def is_gated(self, header: str | None) -> bool:
+        """Say whether the session of a request must set a password before its other actions.
+
+        @param header `Cookie` header.
+        @return True for an open session opened with the token that has not set a password yet.
+        @llmdoc This is the gate of the token login: the session works for the password routes only until
+                `mark_password_set` lifts it.
+        """
+        identifier = self._new_id(header)
+        if identifier is None:
+            return False
+        with self._lock:
+            record = self._sessions.get(identifier)
+            return record is not None and record[0] > time.time() and record[1] and not record[2]
+
+    def mark_password_set(self, header: str | None) -> None:
+        """Lift the gate of the session of a request once it set a password.
+
+        @param header `Cookie` header.
+        """
+        identifier = self._new_id(header)
+        if identifier is None:
+            return
+        with self._lock:
+            record = self._sessions.get(identifier)
+            if record is not None:
+                self._sessions[identifier] = (record[0], record[1], True)
+                self._write("UPDATE browser_sessions SET cleared = 1 WHERE id = ?", (identifier,))
 
     def close(self, header: str | None) -> str:
         """Close the session of a request.
@@ -366,7 +410,7 @@ class Sessions:
         """
         identifier = self._new_id(header)
         with self._lock:
-            self._valid.pop(identifier or "", None)
+            self._sessions.pop(identifier or "", None)
             if identifier:
                 self._write("DELETE FROM browser_sessions WHERE id = ?", (identifier,))
         return f"{self.cookie_name}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"

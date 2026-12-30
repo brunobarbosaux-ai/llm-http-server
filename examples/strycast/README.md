@@ -68,20 +68,27 @@ Open `http://<host>:11290/` for the dashboard or `/chat` for the chat. `/health`
 ## Sign in
 
 The server always keeps the access token (`data/token.txt`); it is the API key for scripts
-(`Authorization: Bearer …`) and the way to recover the account. On top of it you can set a
-human password:
+(`Authorization: Bearer …`) and the master credential of the account. On top of it you can set a
+human password. **Signing in with the token always ends with a password being set** — that is the
+recovery path for a forgotten password:
 
-- On the first visit the login page asks for the token. After signing in, the dashboard opens a
-  dialog offering to set a password (at least 8 characters, letters, digits and symbols such as
-  `. , / & ^ % $`). The dialog reopens on each new browser session until a password is set; closing
-  it with *Not now*, Esc or a click outside keeps it away for the rest of that tab.
-- Once a password exists, the login page asks for it, with a *use access token instead* link for
-  recovery. The dashboard header has a *Set password* / *Change password* button that reopens the
-  dialog.
+- **First visit** (no password yet): the login page asks for the token. After signing in, the
+  dashboard opens a dialog that **must** be completed — set a password (at least 8 characters,
+  letters, digits and symbols such as `. , / & ^ % $`) and the dashboard loads. It cannot be
+  dismissed until then.
+- **With a password already set:** the login page asks for the password. Signing in with the
+  password opens the dashboard normally; the header has a *Change password* button (it asks for the
+  current password).
+- **Forgotten password:** use the *use access token instead* link and sign in with the token. The
+  dashboard opens the same mandatory dialog, and the new password **replaces the old one without
+  asking for it** — the token is the proof. This is the only way to reset a forgotten password.
+- A session opened with the token is *gated*: until a password is set, the server refuses its other
+  API calls (`428`), so the gate cannot be skipped. Sessions opened with the password, and API
+  clients that send the token header directly, are never gated.
 - The password is stored hashed (PBKDF2-HMAC-SHA256) in `data/password.json` (chmod 600); the file
   is created when you first set it. Sign-in attempts are rate-limited per client address.
 - Sessions last 12 hours and are kept in `data/sessions.sqlite`, so a service restart does not sign
-  you out.
+  you out. Sessions opened before the gate existed keep working un-gated.
 
 Environment variables:
 

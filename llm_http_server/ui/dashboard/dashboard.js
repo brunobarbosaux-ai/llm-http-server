@@ -2277,6 +2277,7 @@
   let passwordSetState = false;
   let passwordDialog = null;
   let passwordDialogBackdrop = false;
+  let passwordDialogForced = false;
 
   /**
    * Tell whether the setup prompt was already closed in this tab.
@@ -2308,19 +2309,26 @@
   }
 
   /**
-   * Open the password dialog in setup or change mode.
-   * @param {boolean} changing True to ask for the current password too.
+   * Open the password dialog.
+   * @param {{changing: boolean, forced: boolean}} options `changing` asks for the current password too; `forced` is the
+   *        gate of a token login: it cannot be closed and reloads the page once the password is set.
    * @returns {void}
-   * @llmdoc Clears the fields and the error, sets the title, the note and the focus. Does nothing when the dialog is
-   *         already open, so a second request never stacks.
+   * @llmdoc Clears the fields and the error, sets the title, the note, the focus and whether "Not now" shows. Does
+   *         nothing when the dialog is already open, so a second request never stacks.
    */
-  function openPasswordDialog(changing) {
+  function openPasswordDialog(options) {
     if (!passwordDialog || passwordDialog.open) return;
+    const changing = Boolean(options.changing);
+    const forced = Boolean(options.forced);
+    passwordDialogForced = forced;
     el('password-dialog-title').textContent = changing ? 'Change your password' : 'Set a password';
     el('password-dialog-note').textContent = changing
       ? 'Enter the current password and the new one.'
-      : 'Right now the server only knows the access token. A password of at least 8 characters is easier to remember.';
+      : forced
+        ? 'You signed in with the access token, so set a password to continue. It replaces the previous one.'
+        : 'Right now the server only knows the access token. A password of at least 8 characters is easier to remember.';
     el('password-current-row').hidden = !changing;
+    el('password-cancel').hidden = forced;
     el('password-current').value = '';
     el('password-new').value = '';
     el('password-confirm').value = '';
@@ -2342,10 +2350,11 @@
   }
 
   /**
-   * Read whether a password is set and whether the feature is on, show the header button, and open the prompt on the
-   * first load while no password exists.
+   * Read whether a password is set, whether the feature is on and whether this session is gated, show the header button
+   * and open the dialog when it is needed.
    * @returns {Promise<void>}
-   * @llmdoc A failure keeps the button hidden; the sample mode has no server to ask. The prompt opens by itself only when
+   * @llmdoc A failure keeps the button hidden; the sample mode has no server to ask. A gated session (a token login)
+   *         always opens the forced dialog. Otherwise the dismissible setup prompt opens only when no password exists,
    *         it was not closed in this tab and no other dialog is open, so it never stacks on a switch.
    */
   async function refreshPasswordStatus() {
@@ -2357,13 +2366,16 @@
       return;
     }
     const available = Boolean(status && status.available);
+    const gated = Boolean(status && status.gated);
     passwordSetState = Boolean(status && status.set);
     const button = el('password-button');
     button.hidden = !available;
     button.textContent = passwordSetState ? 'Change password' : 'Set password';
-    if (available && !passwordSetState && !passwordPromptDismissed() &&
-        !(window.ModalApp && window.ModalApp.isOpen())) {
-      openPasswordDialog(false);
+    if (gated) {
+      openPasswordDialog({ changing: false, forced: true });
+    } else if (available && !passwordSetState && !passwordPromptDismissed() &&
+               !(window.ModalApp && window.ModalApp.isOpen())) {
+      openPasswordDialog({ changing: false, forced: false });
     }
   }
 
@@ -2372,7 +2384,8 @@
    * @param {Event} event Submit of the form.
    * @returns {Promise<void>}
    * @llmdoc The `X-Local-Request: 1` header is required by the route; the browser check of the length only avoids a round
-   *         trip, the server validates again. On success the dialog closes and the header button becomes "Change password".
+   *         trip, the server validates again. On success the forced gate reloads the page to load the dashboard now that
+   *         its gate is lifted; otherwise the dialog closes and the header button becomes "Change password".
    */
   async function savePassword(event) {
     event.preventDefault();
@@ -2403,6 +2416,10 @@
         passwordSetState = true;
         clearPasswordPromptDismissed();
         el('password-button').textContent = 'Change password';
+        if (passwordDialogForced) {
+          location.reload(); // the gate is lifted: reload to load the dashboard
+          return;
+        }
         if (passwordDialog.open) passwordDialog.close();
         return;
       }
@@ -2420,18 +2437,19 @@
    */
   function initPassword() {
     passwordDialog = el('password-dialog');
-    el('password-button').addEventListener('click', () => openPasswordDialog(passwordSetState));
+    el('password-button').addEventListener('click',
+      () => openPasswordDialog({ changing: passwordSetState, forced: false }));
     el('password-cancel').addEventListener('click', dismissPasswordDialog);
     el('password-form').addEventListener('submit', savePassword);
     passwordDialog.addEventListener('cancel', (event) => {
-      event.preventDefault(); // stop the default close so the dismissal is recorded first
-      dismissPasswordDialog();
+      event.preventDefault(); // stop the default close so the dismissal is recorded first (or ignored when forced)
+      if (!passwordDialogForced) dismissPasswordDialog();
     });
-    // A click on the backdrop (the dialog itself, not the box) closes and records the dismissal, like the shared dialogs;
-    // the mousedown check keeps a text-selection drag from closing it by accident.
+    // A click on the backdrop (the dialog itself, not the box) closes and records the dismissal, like the shared dialogs,
+    // except for the forced gate, which stays open; the mousedown check keeps a text-selection drag from closing it.
     passwordDialog.addEventListener('mousedown', (event) => { passwordDialogBackdrop = event.target === passwordDialog; });
     passwordDialog.addEventListener('click', (event) => {
-      if (event.target === passwordDialog && passwordDialogBackdrop) dismissPasswordDialog();
+      if (event.target === passwordDialog && passwordDialogBackdrop && !passwordDialogForced) dismissPasswordDialog();
       passwordDialogBackdrop = false;
     });
     refreshPasswordStatus();

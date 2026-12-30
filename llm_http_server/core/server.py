@@ -65,6 +65,9 @@ STOP_TIMEOUT_S = 30.0
 INTERRUPTION_TIMEOUT_S = 2.0
 """Time for the responses cut at the deadline to send their error."""
 WRONG_TOKEN_DELAY_S = 0.5
+GATE_EXEMPT_PATHS = frozenset({SESSION_ROUTE, SESSION_END_ROUTE, PASSWORD_ROUTE, PASSWORD_STATUS_ROUTE})
+"""Routes the token gate leaves open: signing in, signing out and the password routes, so a gated session can still set
+the password that lifts its gate."""
 
 
 class HTTPBodyError(ValueError):
@@ -309,6 +312,23 @@ class HTTPHandler(BaseHTTPRequestHandler):
                 or policy.headers_match(self.headers.get("Authorization"), self.headers.get("X-API-Key"))
                 or self.server.sessions.valid_one(self.headers.get("Cookie")))
 
+    def _gated(self, path: str) -> bool:
+        """Say whether a token-opened session must set a password before this path.
+
+        @param path Request path.
+        @return True when the request is authenticated by a session opened with the token that has not set a password
+                yet, and the path is not one the gate leaves open.
+        @llmdoc The gate is for browser sessions only: a request carrying the token itself (an API client) is never
+                gated. The session, password and page routes stay open, so a gated session can still sign in, set the
+                password that lifts its gate, and load the page that forces it.
+        """
+        policy = self.server.policy
+        if not policy.token or not path.startswith(("/api/", "/v1/")) or path in GATE_EXEMPT_PATHS:
+            return False
+        if policy.headers_match(self.headers.get("Authorization"), self.headers.get("X-API-Key")):
+            return False
+        return self.server.sessions.is_gated(self.headers.get("Cookie"))
+
     def _read_body(self, limit: int) -> bytes:
         """Read the request body with strict framing (RFC 9112, sections 6 and 7.1).
 
@@ -393,6 +413,10 @@ class HTTPHandler(BaseHTTPRequestHandler):
         if policy.requires_token(path) and not authenticated:
             self._refuse(path, 401, "authentication required: send Authorization: Bearer <token> or X-API-Key",
                          {"WWW-Authenticate": "Bearer"})
+            return
+        if self._gated(path):
+            self._refuse(path, 428, "this session was opened with the token: set a password first "
+                         "(POST /api/password)", {"X-Password-Required": "1"})
             return
         try:
             large = path.startswith(("/v1/", "/api/")) and path != SESSION_ROUTE
@@ -903,10 +927,12 @@ def register_session_routes(routes: Routes, policy: Policy, sessions: Callable[[
         body = context["body"] if isinstance(context["body"], dict) else {}
         password, token = body.get("password"), body.get("token")
         accepted = False
+        opened_with_token = False
         if isinstance(password, str) and password_available and password_store.verify(password):
             accepted = True
         elif isinstance(token, str) and policy.token and policy.token_matches(token.strip()):
             accepted = True
+            opened_with_token = True
         if not accepted:
             if rate_limiter is not None:
                 rate_limiter.record_failure(address)
@@ -914,7 +940,8 @@ def register_session_routes(routes: Routes, policy: Policy, sessions: Callable[[
             return _json(401, {"error": "invalid password or token"})
         if rate_limiter is not None:
             rate_limiter.reset(address)
-        return {"status": 204, "headers": {"Set-Cookie": sessions().open(), "Cache-Control": "no-store"},
+        return {"status": 204, "headers": {"Set-Cookie": sessions().open(is_token=opened_with_token),
+                                           "Cache-Control": "no-store"},
                 "bytes": b""}
 
     def close(context: dict[str, Any]) -> dict[str, Any]:
@@ -923,12 +950,14 @@ def register_session_routes(routes: Routes, policy: Policy, sessions: Callable[[
         return {"status": 204, "headers": {"Set-Cookie": cookie, "Cache-Control": "no-store"}, "bytes": b""}
 
     def password_status(context: dict[str, Any]) -> dict[str, Any]:
-        """`GET /api/password/status`: say whether a human password is set and whether the feature is on."""
+        """`GET /api/password/status`: say whether a password is set, whether the feature is on, and whether the
+        current session is gated."""
         available = password_store is not None and password_store.available
-        return _json(200, {"set": bool(available and password_store.is_set()), "available": available})
+        gated = sessions().is_gated(context["headers"].get("cookie"))
+        return _json(200, {"set": bool(available and password_store.is_set()), "available": available, "gated": gated})
 
     def set_password(context: dict[str, Any]) -> dict[str, Any]:
-        """`POST /api/password`: set the first password, or change it when one already exists."""
+        """`POST /api/password`: set the first password, override it from a token login, or change it when one exists."""
         refusal = local_request_refusal(context, "change the password")
         if refusal is not None:
             return refusal
@@ -943,13 +972,19 @@ def register_session_routes(routes: Routes, policy: Policy, sessions: Callable[[
         reason = validate_password(password)
         if reason is not None:
             return _json(400, {"error": reason})
-        if password_store.is_set():
+        cookie = context["headers"].get("cookie")
+        # A token login that has not set a password yet may override the old one without proving it; any other
+        # session (opened with the password, or already cleared) must know the current one.
+        token_session = sessions().is_gated(cookie)
+        if password_store.is_set() and not token_session:
             if not isinstance(current, str) or not password_store.verify(current):
                 return _json(403, {"error": "the current password is wrong"})
         try:
             password_store.set(password)
         except (ValueError, OSError) as error:
             return _json(500, {"error": f"cannot save the password: {error}"})
+        if token_session:
+            sessions().mark_password_set(cookie)  # the gate of this session is lifted now that a password is set
         return {"status": 204, "headers": {"Cache-Control": "no-store"}, "bytes": b""}
 
     routes.register("POST", SESSION_ROUTE, open)
